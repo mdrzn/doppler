@@ -4,7 +4,7 @@ namespace desktop
 priv fn schedule(mut s: Screen, jobs: std.sync.Sink<Job>, now: u64) {
     if s.paused { return }
     if s.prefs.wsl && !s.wsl_busy && (s.last_linux == 0 || now-s.last_linux >= std.num.max(2000u64,s.prefs.interval)) {
-        if jobs.try_send(Job.PollWsl) is .Ok(_) {
+        if jobs.try_send(Job.PollWsl(now)) is .Ok(_) {
             s.wsl_busy = true
             s.last_linux = now
         }
@@ -28,10 +28,19 @@ priv fn check_memory(mut s: Screen, hwnd: u64) needs { Win } {
     }
 }
 
-priv fn step(mut s: Screen, hwnd: u64, mut win: host.WinSampler, mut counters: host.Counters,
-    jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Update>) -> bool needs { Win, host.Win, host.Pdh } {
+priv fn step(mut s: Screen, hwnd: u64, local: std.sync.Sink<u64>,
+    jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Update>) -> bool needs { Win } {
     let now = Win.clock()
-    let dirty = pump(mut s,updates,hwnd)
+    let dirty = pump(mut s,hwnd,updates)
+    if s.search && now-s.blink >= 550 {
+        s.caret_on = s.blink == 0 || !s.caret_on
+        s.blink = now
+        dirty = true
+    }
+    if s.hovered != 0 && !s.tip && !s.dragging && now-s.hover_at > 550 {
+        s.tip = true
+        dirty = true
+    }
     if s.notice != "" && s.expires <= now { s.notice = ""; dirty = true }
     if s.prefs.tray && !s.tray_live && Win.minimized(hwnd) != 0 && Win.visible(hwnd) != 0 {
         if tray(hwnd,0,"") {
@@ -40,20 +49,54 @@ priv fn step(mut s: Screen, hwnd: u64, mut win: host.WinSampler, mut counters: h
         }
     }
     schedule(mut s,jobs,now)
-    if !s.paused && (s.last_win == 0 || now-s.last_win >= s.prefs.interval) {
-        s.sources[0] = host.windows(mut win)
-        s.perf = host.perf(mut counters)
-        s.last_win = now
-        refresh(mut s)
-        record(mut s)
-        check_memory(mut s,hwnd)
-        dirty = true
+    if !s.paused && !s.win_busy && (s.last_win == 0 || now-s.last_win >= s.prefs.interval) {
+        if local.try_send(now) is .Ok(_) {
+            s.win_busy = true
+            s.last_win = now
+        }
     }
     dirty
 }
 
-priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync.Sink<Job>) -> bool needs { Win, host.Win, std.sys.Env, std.sys.Fs } {
+priv fn scroll_info(s: Screen, h: i32) -> (i32,i32,i32,u64) {
+    if s.drag_apps {
+        let top = SUBHEAD+36
+        let height = std.num.max(1i32,h-FOOT-top)
+        let count = group_capacity(s,h,false)
+        let limit = offset_limit(s.apps.len(),count)
+        let thumb = thumb_height(height,s.apps.len(),count)
+        let shift = if limit == 0 { 0i32 } else { (height-thumb)*std.num.min(limit,s.group_offset).to_i32()/limit.to_i32() }
+        return (top,thumb,shift,limit)
+    }
+    let count = if s.page == 3 { docker_count(h) } else { capacity(s,h) }
+    let top = if s.page == 3 { DOCKER_Y } else { list_y(s,h)+36 }
+    let height = std.num.max(1i32,h-list_foot(s)-top)
+    let limit = scroll_limit(s,h)
+    let thumb = thumb_height(height,count+limit,count)
+    let shift = if limit == 0 { 0i32 } else { (height-thumb)*std.num.min(limit,s.offset).to_i32()/limit.to_i32() }
+    (top,thumb,shift,limit)
+}
+
+priv fn drag(mut s: Screen, y: i32, h: i32) {
+    let (top,thumb,_,limit) = scroll_info(s,h)
+    let range = std.num.max(1i32,h-list_foot(s)-top-thumb).to_u64()
+    let pos = std.num.min(range,std.num.max(0i32,y-top-s.grip).to_u64())
+    let next = (limit*pos+range/2)/range
+    if s.drag_apps { s.group_offset = next } else { s.offset = next }
+}
+
+priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync.Sink<Job>)
+    -> bool needs { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.Env, std.sys.Fs } {
     let kind = msg.kind
+    if kind == 0x8003 {
+        s.hovered = 0
+        s.dragging = false
+        s.drag_apps = false
+        s.selecting = false
+        s.pressed = 0
+        s.tip = false
+        return true
+    }
     if kind == 0x8002 {
         let _ = Win.show(hwnd,9)
         let _ = Win.focus(hwnd)
@@ -64,55 +107,167 @@ priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync
     let _ = Win.size(hwnd,mut bounds)
     let dpi = ui_scale(hwnd,bounds)
     let h = (bounds.b*96+dpi-1)/dpi
-    if kind == 0x200 || kind == 0x201 || kind == 0x202 {
-        let x = (msg.lp & 65535).to_i32()*96/dpi
-        let yy = ((msg.lp >> 16) & 65535).to_i32()
-        let y = (if yy > 32767 { yy-65536 } else { yy })*96/dpi
-        let id = locate(hits,x,y)
-        let old = s.hovered
-        s.hovered = id
-        if kind == 0x201 {
-            if id == 31 { s.dragging = true; let _ = Win.capture(hwnd) }
-            else { activate(mut s,hwnd,id,jobs) }
-        }
-        if kind == 0x202 && s.dragging { s.dragging = false; let _ = Win.uncapture() }
-        if s.dragging { drag(mut s,y,h); return true }
-        return kind != 0x200 || id != old
+    if kind == 0xa0 && msg.wp == 9 { // WM_NCMOUSEMOVE on the Snap target
+        let changed = s.hovered != 8
+        s.hovered = 8
+        s.tip = false
+        s.hover_at = Win.clock()
+        let track = MouseTrack { hwnd, flags: 18 }
+        let _ = Win.watch(mut track)
+        let _ = Win.dispatch(msg)
+        return changed
     }
-    if kind == 0x20a {
-        let d = (msg.wp >> 16) & 65535
-        if d > 32767 { s.offset = std.num.min(s.offset+std.num.max(1u64,(65536-d)/40),scroll_limit(s,h)) }
-        else { s.offset -= std.num.min(s.offset,std.num.max(1u64,d/40)) }
+    if kind == 0x2a2 { // WM_NCMOUSELEAVE
+        if s.hovered != 8 { return false }
+        s.hovered = 0
         return true
     }
-    if kind == 0x100 && (msg.lp & 0x40000000) != 0 && (msg.wp == 46 || (msg.wp == 32 && !s.search)) { return false }
-    if kind == 0x100 && key_down(mut s,hwnd,msg.wp,h,jobs) { return true }
+    if (kind == 0xa1 || kind == 0xa3) && msg.wp == 9 {
+        s.keyboard = 0
+        s.pressed = 8
+        s.tip = false
+        let _ = Win.capture(hwnd)
+        return true
+    }
+    if kind == 0xa2 && msg.wp == 9 {
+        if s.pressed == 8 {
+            let _ = Win.uncapture()
+            s.pressed = 0
+            activate(mut s,hwnd,8,h,jobs)
+        }
+        return true
+    }
+    if kind == 0x2a3 {
+        s.hovered = 0
+        s.tip = false
+        if !s.dragging && !s.selecting { s.pressed = 0 }
+        return true
+    }
+    if kind == 0x200 || kind == 0x201 || kind == 0x202 || kind == 0x205 {
+        let x = frame_coord(msg.lp)*96/dpi
+        let y = frame_coord(msg.lp>>16)*96/dpi
+        let id = locate(hits,x,y)
+        let old = s.hovered
+        if kind == 0x201 || kind == 0x205 { s.keyboard = 0 }
+        let old_x = s.mx
+        s.mx = x
+        s.my = y
+        s.hovered = id
+        if id != old {
+            s.hover_at = Win.clock()
+            s.tip = false
+        }
+        if kind == 0x200 {
+            let track = MouseTrack { hwnd }
+            let _ = Win.watch(mut track)
+            let cursor = if id >= 300 && id <= 302 { 32515u64 }
+                else if id == 10 || s.selecting || is_caret(id) { 32513u64 }
+                else if id > 0 && id != 31 && id != 73 && (id < 1000 || id >= FOLD) { 32649u64 } else { 32512u64 }
+            let _ = Win.set_cursor(Win.cursor(0,cursor))
+            if s.selecting && s.search && caret_at(hits,x) is .Some(pos) && pos != s.edit_at {
+                point_cursor(mut s,pos,true)
+                return true
+            }
+        }
+        if kind == 0x201 {
+            s.pressed = id
+            s.tip = false
+            if is_caret(id) {
+                point_cursor(mut s,id-CARET,s.search && Win.check_key(16)<0)
+                s.selecting = true
+                let _ = Win.capture(hwnd)
+            } else if id == 31 || id == 73 {
+                s.drag_apps = id == 73
+                let (top,thumb,shift,_) = scroll_info(s,h)
+                let dy = y-top-shift
+                s.grip = if dy >= 0 && dy < thumb { dy } else { thumb/2 }
+                s.dragging = true
+                let _ = Win.capture(hwnd)
+            } else if id >= 1000 && id < FOLD {
+                activate(mut s,hwnd,id,h,jobs)
+            }
+        }
+        if kind == 0x202 {
+            if s.pressed == 8 { let _ = Win.uncapture() }
+            if s.selecting {
+                s.selecting = false
+                let _ = Win.uncapture()
+            } else if s.dragging {
+                s.dragging = false
+                s.drag_apps = false
+                let _ = Win.uncapture()
+            } else if id == s.pressed && (id < 1000 || id >= FOLD) {
+                activate(mut s,hwnd,id,h,jobs)
+            }
+            s.pressed = 0
+        }
+        if kind == 0x205 && s.menu == 0 && is_list(s) && id >= 1000 && id < FOLD && id-1000 < s.items.len() {
+            let it = s.items[id-1000]
+            select_item(mut s,it)
+            s.menu = 2
+            s.menu_x = x
+            s.menu_y = y
+            s.search = false
+        }
+        if s.dragging { drag(mut s,y,h); return true }
+        return kind != 0x200 || id != old || (id >= 300 && id <= 302 && old_x != x)
+    }
+    if kind == 0x20a {
+        let pos = FramePoint { x: frame_coord(msg.lp), y: frame_coord(msg.lp>>16) }
+        let local = FrameApi.local(hwnd,mut pos) != 0
+        let pointer = if local { pos.x*96/dpi } else { s.mx }
+        s.wheel -= frame_coord(msg.wp>>16)
+        let diff = s.wheel/40
+        s.wheel -= diff*40
+        if diff == 0 { return false }
+        if s.menu == 5 { scroll_logs(mut s,diff,h); return true }
+        if s.menu != 0 { return false }
+        if split_groups(s) && pointer >= workspace_width(s,s.host_width) && pointer < panels_start(s,s.host_width) {
+            let limit = offset_limit(s.apps.len(),group_capacity(s,h,false))
+            s.group_offset = std.num.min(limit,std.num.max(0i32,s.group_offset.to_i32()+diff).to_u64())
+            return true
+        }
+        if s.page == 1 {
+            s.overview = std.num.min(5i32,std.num.max(0i32,s.overview.to_i32()+if diff > 0 { 1i32 } else { -1i32 })).to_u64()
+            return true
+        }
+        s.offset = std.num.min(scroll_limit(s,h),std.num.max(0i32,s.offset.to_i32()+diff).to_u64())
+        s.tip = false
+        return true
+    }
+    if kind == 0x100 && (msg.lp & 0x40000000) != 0 && ((msg.wp == 46 || msg.wp == 32) && !s.search) { return false }
+    if (kind == 0x100 || (kind == 0x104 && msg.wp == 121)) && focus_key(mut s,hwnd,msg.wp,h,hits,jobs) { return true }
+    if kind == 0x100 && key_down(mut s,hwnd,msg.wp,h) { return true }
     if kind == 0x102 { type_code(mut s,msg.wp); return true }
     let _ = Win.translate(msg)
     let _ = Win.dispatch(msg)
     false
 }
 
-priv fn run_ui(hwnd: u64, jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Update>) -> u8 needs { std.sys.Env, std.sys.Fs, Win, host.Win, host.Pdh } {
-    let win = host.WinSampler {}
-    let counters = host.Counters.new()
-    defer host.release_perf(mut counters)
+
+priv fn run_ui(hwnd: u64, jobs: std.sync.Sink<Job>, local: std.sync.Sink<u64>, updates: std.sync.Channel<Update>,
+    move initial: model.Source) -> u8 needs { std.sys.Env, std.sys.Fs, Win, FrameApi, IconApi, ClipboardApi, host.Win } {
     let s = Screen { prefs: settings() }
-    s.sources.push(host.windows(mut win))
+    s.sources.push(move initial)
     refresh(mut s)
     schedule(mut s,jobs,Win.clock())
     if s.prefs.top { pin(hwnd,true) }
-    let _ = Win.show(hwnd,4)
     let _ = Win.timer(hwnd,1,100,0)
-    let hits = paint(hwnd,s)
-    let _ = host.perf(mut counters)
+    let icons = AppIcons {}
+    defer release_icons(mut icons)
+    let frame = Surface {}
+    defer dispose_surface(mut frame)
+    let hits = paint(hwnd,mut s,mut icons,mut frame)
+    let _ = Win.show(hwnd,4)
     let m = Msg {}
     while Win.get(mut m,0,0,0) > 0 {
+        let last_hover = s.hovered
+        let had_tip = s.tip
         let dirty = if m.kind == 15 && m.hwnd == hwnd {
             let _ = Win.validate(hwnd,0)
             true
         } else if m.kind == 275 && m.hwnd == hwnd {
-            step(mut s,hwnd,mut win,mut counters,jobs,updates)
+            step(mut s,hwnd,local,jobs,updates)
         } else if m.hwnd == hwnd {
             input(mut s,hwnd,m,hits,jobs)
         } else {
@@ -121,7 +276,8 @@ priv fn run_ui(hwnd: u64, jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Up
             false
         }
         if dirty && Win.minimized(hwnd) == 0 && Win.visible(hwnd) != 0 {
-            hits = paint(hwnd,s)
+            if m.kind == 0x200 && !had_tip && repaint_hover(hwnd,s,frame,mut icons,last_hover) { continue }
+            hits = paint(hwnd,mut s,mut icons,mut frame)
         }
     }
     if s.tray_live { let _ = tray(hwnd,2,"") }

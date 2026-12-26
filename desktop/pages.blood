@@ -2,135 +2,273 @@
 namespace desktop
 
 priv const NAMES: [str;5] = ["Processes","Performance","Coding agents","Containers","Settings"]
-priv const ICONS: [u16;5] = [0xe8a9,0xe9d9,0xe943,0xe7b8,0xe713]
-priv const TOP: i32 = 240
-priv const ROW: i32 = 35
-priv const FOOT: i32 = 58
+priv const FOOT: i32 = 38
+priv const BAR: i32 = 50
+priv const SUBHEAD: i32 = 118
+priv const ROW: i32 = 39
+priv const FOLD: u64 = 10_000_000
 
-priv fn capacity(h: i32) -> u64 { std.num.max(1i32,(h-TOP-FOOT)/ROW).to_u64() }
-priv fn side(w: i32) -> i32 { if w >= 1040 { 204 } else { 170 } }
-priv fn main_x(w: i32) -> i32 { side(w)+24 }
+priv fn is_list(s: Screen) -> bool { s.page == 0 || s.page == 2 }
+priv fn side(w: i32) -> i32 { if w < 1050 { 66 } else if w < 1200 { 186 } else { 212 } }
+priv fn gap(w: i32) -> i32 { if w < 1050 { 17 } else { 24 } }
+priv fn main_x(w: i32) -> i32 { side(w)+gap(w) }
+priv fn metrics(s: Screen, h: i32) -> bool { s.prefs.summary && !s.wide && h >= 610 }
+priv fn list_y(s: Screen, h: i32) -> i32 { if metrics(s,h) { 239 } else { SUBHEAD+1 } }
+priv fn row_height(s: Screen) -> i32 { if s.prefs.compact { 30 } else { ROW } }
+priv fn capacity(s: Screen, h: i32) -> u64 { std.num.max(1i32,(h-list_y(s,h)-36-FOOT)/row_height(s)).to_u64() }
+priv fn pane_width(w: i32) -> i32 { std.num.min(344i32,std.num.max(286i32,w/4)) }
+priv fn table_width(s: Screen, w: i32) -> i32 {
+    let space = w-main_x(w)-gap(w)
+    if s.picked is .Some(_) && space-pane_width(w) >= 610 { return space-pane_width(w) }
+    space
+}
 
 priv fn status_wsl(s: Screen) -> str {
     if !s.prefs.wsl { return "Disabled" }
-    if s.waiting { return "Connecting…" }
-    if s.sources.len() <= 1 { return "No active distro" }
+    if s.waiting && s.paused { return "Paused" }
+    if s.waiting { return "Connecting" }
+    if s.sources.len() <= 1 { return "Offline" }
     let gi = guest_index(s)
     if gi == 0 { return "Unavailable" }
     mem(used(s.sources[gi]))
 }
 
-priv fn sidebar(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+priv fn caption(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    fill(c,0,0,c.w,BAR,RAIL)
+    wave(c,20,12,RED)
+    label(c,58,0,120,BAR,"Doppler",4,PAPER,0)
+    hairline(c,0,BAR-1,c.w,EDGE)
+    let col = if s.paused { AMBER } else { MINT }
+    let x = c.w-307
+    let txt = if s.paused { "Paused" } else { "Live  ·  ${s.prefs.interval/1000}s" }
+    dot(c,x,18,14,tint(RAIL,col,13))
+    dot(c,x+4,22,6,col)
+    label(c,x+22,0,66,BAR,txt,2,if s.paused { AMBER } else { SOFT },0)
+    target(mut hits,11,x,5,80,40)
+    tool(c,s,mut hits,11,c.w-218,9,32,if s.paused { 0xe768u16 } else { 0xe769u16 },s.paused)
+    tool(c,s,mut hits,27,c.w-182,9,32,0xe72c,false)
+    divider(c,c.w-146,15,20,BORDER)
+    for i in 0u64..3 {
+        let a = c.w-138+i.to_i32()*46
+        if s.hovered == i+7 { fill(c,a,0,46,BAR-1,if i == 2 { 0xc13e45u32 } else { EDGE }) }
+        let code = if i == 2 { 0xe8bbu16 } else if i == 0 { 0xe921u16 } else if c.maximized { 0xe923u16 } else { 0xe922u16 }
+        symbol(c,14,a,0,46,BAR,code,if s.hovered == i+7 { PAPER } else { SOFT })
+        target(mut hits,7+i,a,0,46,BAR)
+    }
+}
+
+priv fn nav_row(c: Canvas, s: Screen, mut hits: Vec<Hit>, i: u64, y: i32) needs { Win } {
     let edge = side(c.w)
-    fill(c,0,0,edge,c.h,0x15181e)
-    fill(c,edge,0,1,c.h,0x252830)
-    wave(c,23,23,RED)
-    label(c,66,14,edge-70,46,"Doppler",4,PAPER,0)
-    for i in 0u64..5 {
-        let y = if i == 4 { c.h-58 } else { 86+46*i.to_i32() }
-        let current = s.page == i
-        let color = if current { PAPER } else { SOFT }
-        if current || s.hovered == i+1 {
-            tile(c,12,y,edge-24,40,7,if current { 0x332427u32 } else { 0x21252du32 })
+    let chosen = s.page == i
+    let hover = s.hovered == i+1
+    let x = if edge < 90 { 11i32 } else { 12i32 }
+    if chosen || hover {
+        tile(c,x,y,edge-x*2,40,8,if chosen { 0x392629u32 } else { HOVER })
+    }
+    let color = if chosen { 0xff8a80u32 } else if hover { PAPER } else { SOFT }
+    nav_icon(c,23,y+10,i,color)
+    if edge > 90 {
+        label(c,56,y,edge-72,40,if i == 5 { "Shortcuts" } else { NAMES[i] },1,color,0)
+        if i == 5 { label(c,edge-53,y,25,40,"F1",11,MUTED,2) }
+    }
+    target(mut hits,i+1,x,y,edge-x*2,40)
+}
+
+priv fn env_row(c: Canvas, s: Screen, mut hits: Vec<Hit>, id: u64, y: i32, name: str, count: str, chosen: bool, nested: bool) needs { Win } {
+    let edge = side(c.w)
+    let compact = edge < 90
+    let x = if nested && !compact { 42i32 } else { 25i32 }
+    let bg = if chosen { 0x252931u32 } else if s.hovered == id { HOVER } else { RAIL }
+    if bg != RAIL { tile(c,12,y,edge-24,36,7,bg) }
+    if nested && !compact {
+        fill(c,27,y,1,18,BORDER)
+        fill(c,27,y+17,8,1,BORDER)
+    }
+    source_mark(c,x,y+10,name,id == 13,bg)
+    if !compact {
+        label(c,x+29,y,edge-x-96,36,name,if chosen { 1u64 } else { 0u64 },if chosen { PAPER } else { SOFT },0)
+        label(c,edge-68,y,43,36,count,11,if chosen { PAPER } else { MUTED },2)
+    }
+    target(mut hits,id,12,y,edge-24,36)
+}
+
+priv fn sidebar(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let edge = side(c.w)
+    let compact = edge < 90
+    fill(c,0,BAR,edge,c.h-BAR,RAIL)
+    divider(c,edge-1,BAR,c.h-BAR,EDGE)
+    for i in 0u64..4 { nav_row(c,s,mut hits,i,68+44*i.to_i32()) }
+    hairline(c,20,261,edge-40,EDGE)
+    let env_label = !compact && c.h >= 500
+    if env_label { label(c,24,275,edge-40,23,"ENVIRONMENTS",9,MUTED,0) }
+    let yy = if env_label { 305i32 } else { 274i32 }
+    let visible = is_list(s)
+    let total = 0u64
+    for i in 1..s.sources.len() { total += s.sources[i].rows.len() }
+    env_row(c,s,mut hits,13,yy,"Windows","${s.sources[0].rows.len()}",visible && s.query.scope == 1,false)
+    let linux = visible && s.query.scope == 2
+    let amount = if !s.prefs.wsl { "Off" } else if s.waiting { "…" } else { "$total" }
+    env_row(c,s,mut hits,14,yy+38,"WSL 2",amount,linux && s.query.origin == "",false)
+    let base = yy+76
+    for i in 1..std.num.min(90u64,s.sources.len()) {
+        if base+36 > c.h-122 { break }
+        let src = s.sources[i]
+        env_row(c,s,mut hits,100+i,base,src.name,if src.error != "" { "!" } else { "${src.rows.len()}" },linux && s.query.origin == src.name,true)
+        base += 36
+    }
+    if !s.pinned.is_empty() && c.h-base > 207 {
+        hairline(c,20,base+15,edge-40,EDGE)
+        if !compact { label(c,24,base+29,edge-40,22,"PINNED",9,MUTED,0) }
+        let start = if compact { base+28 } else { base+58 }
+        for i in 0..s.pinned.len() {
+            let y = start+i.to_i32()*36
+            if y+36 > c.h-116 { break }
+            let .Some(it) = find_key(s,s.pinned[i]) else { continue }
+            let row = s.sources[it.source].rows[it.index]
+            if s.hovered == 200+i || selected(s,it) { tile(c,12,y,edge-24,34,6,HOVER) }
+            process_mark(c,row,it.source == 0,24,y+8,18,mut icons)
+            if !compact {
+                label(c,53,y,edge-123,34,row.name,6,PAPER,0)
+                label(c,edge-71,y,47,34,"${num1(row.cpu)}%",11,MUTED,2)
+            }
+            target(mut hits,200+i,12,y,edge-24,34)
         }
-        if current { tile(c,12,y+10,3,20,2,RED) }
-        if i == 2 { label(c,20,y,28,40,">_",7,if current { RED } else { SOFT },1) }
-        else { glyph(c,20,y,28,40,ICONS[i],if current { RED } else { SOFT }) }
-        label(c,55,y,edge-64,40,NAMES[i],1,color,0)
-        target(mut hits,i+1,12,y,edge-24,40)
     }
-    fill(c,22,288,edge-44,1,EDGE)
-    label(c,24,301,edge-48,25,"ENVIRONMENTS",2,MUTED,0)
-    let size = std.num.max(0i32,(c.h-436)/35).to_u64()
-    for i in 0..std.num.min(size,std.num.max(2u64,s.sources.len())) {
-        let y = 333+i.to_i32()*35
-        let live = i < s.sources.len()
-        let name = if live { s.sources[i].name } else { "WSL 2" }
-        let ok = live && s.sources[i].error == ""
-        let col = if !ok { MUTED } else if i == 0 { ICE } else { MINT }
-        if s.hovered == 100+i { tile(c,12,y,edge-24,33,6,0x21252d) }
-        dot(c,25,y+13,7,col)
-        label(c,43,y,edge-112,33,name,0,if ok { PAPER } else { MUTED },0)
-        let count = if ok { "${s.sources[i].rows.len()}" } else if s.waiting && s.prefs.wsl { "…" } else { "—" }
-        label(c,edge-65,y,40,33,count,7,col,2)
-        target(mut hits,100+i,12,y,edge-24,33)
-    }
-    if c.h > 514 {
-        let interval = if s.paused { "Paused" } else { "Live   ·   ${s.prefs.interval/1000}s" }
-        dot(c,26,c.h-92,7,if s.paused { AMBER } else { MINT })
-        label(c,43,c.h-106,edge-55,34,interval,6,SOFT,0)
-        fill(c,22,c.h-65,edge-44,1,EDGE)
-    }
+    hairline(c,20,c.h-111,edge-40,EDGE)
+    nav_row(c,s,mut hits,5,c.h-99)
+    nav_row(c,s,mut hits,4,c.h-55)
+}
+
+priv fn badge(c: Canvas, x: i32, y: i32, text: str, color: u32) needs { Win } {
+    let span = measure(c,text,2)+18
+    tile(c,x,y,span,23,7,tint(BG,color,13))
+    label(c,x,y,span,23,text,2,color,1)
 }
 
 priv fn header(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let x = main_x(c.w)
-    label(c,x,14,210,47,NAMES[s.page],3,PAPER,0)
-    let right = c.w-24
-    if s.page == 4 { return }
-    if s.page == 0 || s.page == 2 {
-        let width = std.num.min(315i32,right-x-314)
-        let a = right-108-width
-        if width >= 160 {
-            tile(c,a,20,width,36,7,if s.search { RED } else { EDGE })
-            tile(c,a+1,21,width-2,34,6,PANEL)
-            glyph(c,a+7,20,26,36,0xe721,SOFT)
-            let empty = s.query.text.is_empty()
-            let text = if s.search { "${s.query.text}|" } else if empty { "Search processes" } else { s.query.text }
-            label(c,a+38,20,width-72,36,text,0,if empty && !s.search { MUTED } else { PAPER },0)
-            target(mut hits,10,a,20,width,36)
-            if !empty {
-                glyph(c,a+width-31,20,29,36,0xe711,SOFT)
-                target(mut hits,16,a+width-32,20,32,36)
-            } else if width > 242 && !s.search {
-                label(c,a+width-68,20,54,36,"Ctrl+F",2,MUTED,2)
+    let right = c.w-gap(c.w)
+    let title = if s.grouped && s.page == 0 { "Applications" } else { NAMES[s.page] }
+    let narrow_search = is_list(s) && c.w < 780 && (s.search || s.query.text != "")
+    if !narrow_search { label(c,x,BAR,230,SUBHEAD-BAR,title,3,PAPER,0) }
+    let end = x+measure(c,title,3)+14
+    if !is_list(s) { return }
+    let count = if s.grouped { s.apps.len() } else { s.items.len() }
+    if !narrow_search && end+65 < right-258 { badge(c,end,73,"$count",SOFT) }
+    let tree = !s.grouped && s.query.tree && s.query.text == ""
+    let a = right-161
+    card(c,a,67,117,35,8,RAIL,EDGE)
+    for i in 0u64..3 {
+        let left = a+3+37*i.to_i32()
+        let id = [28u64,15,29][i]
+        let on = if s.grouped { i == 2 } else { i < 2 && tree == (i == 1) }
+        if on || s.hovered == id { tile(c,left,70,37,29,6,if on { 0x333640u32 } else { HOVER }) }
+        let ink = if on { PAPER } else { MUTED }
+        if i == 0 {
+            for j in 0i32..3 {
+                tile(c,left+10,79+5*j,3,2,1,ink)
+                tile(c,left+15,79+5*j,12,2,1,ink)
+            }
+        } else if i == 2 {
+            for j in 0i32..2 {
+                for k in 0i32..2 { tile(c,left+11+8*j,77+8*k,6,6,2,ink) }
+            }
+        } else {
+            tile(c,left+10,77,6,5,1,ink)
+            fill(c,left+12,82,1,9,ink)
+            for k in 0i32..2 {
+                fill(c,left+13,84+6*k,6,1,ink)
+                tile(c,left+19,82+6*k,7,5,1,ink)
             }
         }
+        target(mut hits,id,left,67,37,35)
     }
-    button(c,mut hits,11,right-92,22,92,if s.paused { "Resume" } else { "Pause" },s.paused,s.hovered)
+    card(c,right-35,67,35,35,8,if s.hovered == 18 || s.menu == 1 { HOVER } else { PANEL },BORDER)
+    glyph(c,right-35,67,35,35,0xe9e9,SOFT)
+    target(mut hits,18,right-35,67,35,35)
+    let filters = a-47
+    card(c,filters,67,35,35,8,if s.hovered == 19 || s.menu == 8 { HOVER } else { PANEL },BORDER)
+    glyph(c,filters,67,35,35,0xe71c,if s.menu == 8 { RED } else { SOFT })
+    target(mut hits,19,filters,67,35,35)
+    let width = if narrow_search { filters-x-9 } else { std.num.min(334i32,filters-end-76) }
+    if width >= 115 {
+        search_box(c,s,mut hits,filters-9-width,67,width)
+    } else {
+        card(c,filters-44,67,35,35,8,if s.hovered == 10 { HOVER } else { PANEL },BORDER)
+        glyph(c,filters-44,67,35,35,0xe721,SOFT)
+        target(mut hits,10,filters-44,67,35,35)
+    }
+}
+
+priv fn metric_name(i: u64) -> str {
+    let names = ["CPU","Memory","WSL 2 memory","GPU","Disk","Network"]
+    names[i].clone()
+}
+
+priv fn metric_ink(i: u64) -> u32 { [RED,ICE,MINT,LILAC,AMBER,ICE][i] }
+
+priv fn metric_value(s: Screen, i: u64) -> str {
+    if i == 0 { return "${num1(s.sources[0].cpu)}%" }
+    if i == 1 { return "${num1(share(s.sources[0]))}%" }
+    if i == 2 { return status_wsl(s) }
+    if i == 3 && s.perf.gpu >= 0.0 { return "${num1(s.perf.gpu)}%" }
+    if i == 4 && s.perf.disk_ok { return rate(s.perf.disk_read+s.perf.disk_write) }
+    if i == 5 && s.perf.net_ok { return rate(s.perf.received+s.perf.sent) }
+    "—"
 }
 
 priv fn overview(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let x = main_x(c.w)
-    let w = c.w-x-24
-    let win = s.sources[0]
-    let cpu = "${num1(win.cpu)}%"
-    let ram = "${num1(share(win))}%"
-    let guest = status_wsl(s)
-    let summary = [cpu,ram,guest]
-    let labels = ["Windows CPU","Physical memory","WSL 2 memory"]
-    let colors = [RED,ICE,MINT]
-    tile(c,x,76,w,76,9,PANEL)
-    for i in 0u64..3 {
-        let a = x+w*i.to_i32()/3
-        if i > 0 { fill(c,a,91,1,46,EDGE) }
-        label(c,a+18,85,w/3-28,22,labels[i],2,SOFT,0)
-        let valid = i != 2 || guest_index(s) != 0
-        label(c,a+17,104,w/3-26,36,summary[i],if valid { 3u64 } else { 1u64 },if valid { PAPER } else { MUTED },0)
-        if valid { trace(c,s,i,a+138,96,w/3-156,37,colors[i],25,100.0) }
+    let w = c.w-x-gap(c.w)
+    for i in 0u64..4 {
+        let a = x+(w+12)*i.to_i32()/4
+        let width = x+(w+12)*(i.to_i32()+1)/4-a-12
+        let col = metric_ink(i)
+        let hover = s.hovered == i+53
+        card(c,a,SUBHEAD,width,104,11,if hover { INPUT } else { PANEL },if hover { tint(EDGE,col,40) } else { EDGE })
+        let text = metric_value(s,i)
+        let valid = metric_valid(s,i)
+        let tight = width < 146
+        let inset = if tight { 10i32 } else { 15i32 }
+        label(c,a+inset,129,width-2*inset,19,if tight && i == 2 { "WSL 2 RAM" } else { metric_name(i) },8,SOFT,0)
+        let font = if !valid { 8u64 } else if tight { 4u64 } else { 10u64 }
+        label(c,a+inset,147,width-2*inset,29,text,font,if valid { PAPER } else { MUTED },0)
+        if hover && !tight { symbol(c,14,a+width-36,128,24,22,0xe8ab,col) }
+        else if valid && width >= 223 {
+            let note = if i == 0 { "${s.sources[0].rows.len()} processes" } else if i == 1 { mem(used(s.sources[0])) }
+                else if i == 2 { s.sources[guest_index(s)].name.clone() } else { "Busiest engine" }
+            let start = measure(c,metric_name(i),8)+24
+            label(c,a+start,129,width-start-15,19,note,11,MUTED,2)
+        }
+        if valid {
+            trace(c,s,i,a+12,180,width-24,32,col,32,100.0)
+        }
+        target(mut hits,i+53,a,SUBHEAD,width,104)
     }
-    target(mut hits,2,x,76,w,76)
 }
 
-priv fn render(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
-    if c.w < 803 || c.h < 455 {
-        wave(c,18,16,RED)
-        label(c,18,56,c.w-30,55,"Enlarge the window to see Doppler.",1,PAPER,0)
+priv fn render(mut c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    caption(c,s,mut hits)
+    if c.w < 528 || c.h < 450 {
+        label(c,18,58,c.w-30,50,"Enlarge the window to see the process list.",1,PAPER,0)
         return
     }
-    sidebar(c,s,mut hits)
+    sidebar(c,s,mut hits,mut icons)
+    c.w = workspace_width(s,c.full)
     header(c,s,mut hits)
-    if s.page == 1 { performance(c,s) }
+    if s.page == 1 { performance(c,s,mut hits) }
     else if s.page == 3 { containers_page(c,s,mut hits) }
     else if s.page == 4 { prefs_page(c,s,mut hits) }
     else {
-        overview(c,s,mut hits)
-        processes(c,s,mut hits)
+        if metrics(s,c.h) {
+            if s.group_back { group_summary(c,s,mut hits,mut icons) }
+            else { overview(c,s,mut hits) }
+        }
+        if s.grouped { group_list(c,s,mut hits,mut icons,main_x(c.w),list_y(s,c.h),c.w-main_x(c.w)-gap(c.w),true) }
+        else { processes(c,s,mut hits,mut icons) }
+        if s.wide || split_groups(s) { workspace_panels(c,s,mut hits,mut icons) }
     }
-    if s.notice != "" {
-        let x = main_x(c.w)
-        tile(c,x,c.h-FOOT-48,c.w-x-24,44,7,0x49332b)
-        label(c,x+15,c.h-FOOT-48,c.w-x-54,44,s.notice,1,0xffd0a6,0)
-        target(mut hits,17,x,c.h-FOOT-48,c.w-x-24,44)
-    }
+    if s.menu != 1 && s.menu != 2 && s.menu != 8 { c.w = c.full }
+    overlays(c,s,mut hits)
+    focus_box(c,s,hits)
 }

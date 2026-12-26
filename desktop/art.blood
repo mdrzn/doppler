@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn windows_mark(c: Canvas, x: i32, y: i32, size: i32, col: u32) needs { Win } {
+    let n = (size-1)/2
+    for i in 0i32..2 {
+        for j in 0i32..2 { fill(c,x+i*(size-n),y+j*(size-n),n,n,col) }
+    }
+}
+
+priv fn linux_mark(c: Canvas, x: i32, y: i32, size: i32, col: u32) needs { Win } {
+    let a = x+size/2
+    let b = y+size/2
+    line(c,a-6,b-4,a-2,b,1.5,col)
+    line(c,a-2,b,a-6,b+4,1.5,col)
+    line(c,a,b+4,a+5,b+4,1.5,col)
+}
+
+priv fn ubuntu_mark(c: Canvas, x: i32, y: i32, col: u32, bg: u32) needs { Win } {
+    let p = path()
+    let _ = Win.add_arc(p,(x+2).to_f32(),(y+2).to_f32(),12.0,12.0,0.0,360.0)
+    ink_path(c,p,col,2.1)
+    let _ = Win.free_path(p)
+    for i in 0u64..3 {
+        let a = x.to_f32()+[1.65f32,11.3,11.3][i]
+        let b = y.to_f32()+[8.0f32,2.2,13.8][i]
+        circle(c,a,b,2.85,bg)
+        circle(c,a,b,1.85,col)
+    }
+}
+
+priv fn source_color(name: str, win: bool) -> u32 {
+    if win { return ICE }
+    if name.starts_with("Ubuntu") { return 0xff9565 }
+    if name.starts_with("Debian") { return 0xf483ac }
+    MINT
+}
+
+priv fn source_mark(c: Canvas, x: i32, y: i32, name: str, win: bool, bg: u32) needs { Win } {
+    let col = source_color(name,win)
+    if win { windows_mark(c,x+1,y+1,14,col) }
+    else if name.starts_with("Ubuntu") { ubuntu_mark(c,x,y,col,bg) }
+    else { linux_mark(c,x,y,16,col) }
+}
+
+priv fn process_mark(c: Canvas, row: model.Row, win: bool, x: i32, y: i32, size: i32, mut icons: AppIcons) needs { Win, IconApi } {
+    if win && draw_app(mut icons,c.dc,px(c,x),px(c,y),px(c,size),row) { return }
+    let key = std.text.ascii_lower_str(row.name)
+    let agent = model.agent_name(row.name)
+    let k = size/2
+    let mid = x+k
+    let cy = y+k
+    if key == "claude" || key == "claude.exe" {
+        for i in 0u64..6 {
+            let dx = [9i32,8,4,0,-5,-8][i]*size/22
+            let dy = [0i32,5,8,10,8,5][i]*size/22
+            line(c,mid-dx,cy-dy,mid+dx,cy+dy,size.to_f32()/9.0,0xf09a70)
+        }
+    } else if key == "node" || key == "node.exe" || key == "nodejs" {
+        let p = path()
+        let dx = 4*size/10
+        let dy = size/4
+        let xx = [mid,mid+dx,mid+dx,mid,mid-dx,mid-dx,mid]
+        let yy = [cy-k+1,cy-dy,cy+dy,cy+k-1,cy+dy,cy-dy,cy-k+1]
+        for j in 0u64..6 { let _ = Win.add_line(p,xx[j].to_f32(),yy[j].to_f32(),xx[j+1].to_f32(),yy[j+1].to_f32()) }
+        solid_path(c,p,0x77c683)
+        let _ = Win.free_path(p)
+        label(c,x,y-1,size,size,"n",if size > 26 { 4u64 } else { 2u64 },0x173f27,1)
+    } else if agent {
+        tile(c,x,y,size,size,size/4,0xe4e9f4)
+        line(c,mid-5,cy-4,mid-1,cy,1.7,0x18202d)
+        line(c,mid-1,cy,mid-5,cy+4,1.7,0x18202d)
+        line(c,mid+1,cy+4,mid+5,cy+4,1.7,0x18202d)
+    } else if win {
+        tile(c,x,y,size,size,size/4,0x253349)
+        if row.state == "Restricted" {
+            symbol(c,if size > 26 { 5u64 } else { 14u64 },x,y,size,size,0xe72e,ICE)
+        } else {
+            windows_mark(c,x+size/4,y+size/4,size/2+1,ICE)
+        }
+    } else {
+        tile(c,x,y,size,size,size/4,0x203631)
+        linux_mark(c,x,y,size,MINT)
+    }
+}
+
+// Custom stroke icons share a twenty-unit grid.
+priv fn nav_icon(c: Canvas, x: i32, y: i32, index: u64, col: u32) needs { Win } {
+    if index == 0 {
+        for i in 0i32..3 {
+            let h = [8i32,15,11][i.to_u64()]
+            let a = x+4+6*i
+            line(c,a,y+17,a,y+17-h,2.25,col)
+        }
+    } else if index == 1 {
+        let p = path()
+        let a = [0i32,5,8,12,15,19]
+        let b = [11i32,11,3,17,9,9]
+        for j in 0u64..5 {
+            let _ = Win.add_line(p,(x+a[j]).to_f32(),(y+b[j]).to_f32(),(x+a[j+1]).to_f32(),(y+b[j+1]).to_f32())
+        }
+        ink_path(c,p,col,1.8)
+        let _ = Win.free_path(p)
+    } else if index == 2 {
+        let p = rounded_path((x+1).to_f32(),(y+2).to_f32(),18.0,16.0,3.0)
+        ink_path(c,p,col,1.6)
+        let _ = Win.free_path(p)
+        line(c,x+5,y+7,x+8,y+10,1.5,col)
+        line(c,x+8,y+10,x+5,y+13,1.5,col)
+        line(c,x+11,y+13,x+15,y+13,1.5,col)
+    } else if index == 3 {
+        let a = [10i32,18,18,10,2,2,10,18]
+        let b = [1i32,5,15,19,15,5,1,5]
+        for i in 0u64..6 { line(c,x+a[i],y+b[i],x+a[i+1],y+b[i+1],1.6,col) }
+        line(c,x+2,y+5,x+10,y+9,1.6,col)
+        line(c,x+10,y+9,x+18,y+5,1.6,col)
+        line(c,x+10,y+9,x+10,y+19,1.6,col)
+    } else { symbol(c,15,x,y,20,20,if index == 4 { 0xe713u16 } else { 0xe765u16 },col) }
+}

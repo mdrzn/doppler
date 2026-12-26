@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Keep focus on the same command across repaints. List entries have their
+// own arrow-key navigation. Omit obscured controls and the destructive
+// confirmation button from tab order.
+priv fn keyboard_targets(hits: Vec<Hit>, menu: u64) -> Vec<Hit> {
+    let list: Vec<Hit> = []
+    for item in hits {
+        let id = item.id
+        if id == 0 || id >= 300 || id == 31 || id == 73 || id == 59 || id == 17 { continue }
+        if id == 39 && (menu == 0 || item.w > 150) { continue }
+        if menu != 0 && item.y < BAR { continue }
+        let x = item.x+if id == 10 { 9i32 } else { item.w/2 }
+        if locate(hits,x,item.y+item.h/2) != id { continue }
+        if list.is_empty() || list[list.len()-1].id != id { list.push(item) }
+    }
+    list
+}
+
+priv fn move_focus(mut s: Screen, hits: Vec<Hit>, backwards: bool) {
+    let options = keyboard_targets(hits,s.menu)
+    let count = options.len()
+    let current = if s.search { 10u64 } else { s.keyboard }
+    s.search = false
+    s.hovered = 0
+    s.tip = false
+    if count == 0 { s.keyboard = 0; return }
+    let next = if backwards { count-1 } else { 0u64 }
+    for k in 0..count {
+        if options[k].id == current {
+            next = (k+if backwards { count-1 } else { 1u64 })%count
+            break
+        }
+    }
+    s.keyboard = options[next].id
+    if s.keyboard == 10 { focus_query(mut s) }
+}
+
+priv fn focus_box(c: Canvas, s: Screen, hits: Vec<Hit>) needs { Win } {
+    if s.keyboard == 0 || s.search { return }
+    for item in keyboard_targets(hits,s.menu) {
+        if item.id != s.keyboard { continue }
+        let p = rounded_path((item.x+1).to_f32(),(item.y+1).to_f32(),(item.w-2).to_f32(),(item.h-2).to_f32(),6.0)
+        ink_path(c,p,ICE,1.6)
+        let _ = Win.free_path(p)
+        return
+    }
+}
+
+priv fn focus_key(mut s: Screen, hwnd: u64, key: u64, h: i32, hits: Vec<Hit>, jobs: std.sync.Sink<Job>)
+    -> bool needs { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.Env, std.sys.Fs } {
+    if key == 9 || ((s.menu == 1 || s.menu == 2 || s.menu == 8) && (key == 38 || key == 40)) {
+        move_focus(mut s,hits,key == 38 || (key == 9 && Win.check_key(16)<0))
+        return true
+    }
+    if key == 16 || key == 17 || key == 18 { return false }
+    if s.menu == 0 && (key == 93 || (key == 121 && Win.check_key(16)<0)) && selected_row(s) is .Some(_) {
+        s.menu = 2
+        s.menu_x = main_x(workspace_width(s,s.host_width))+40
+        s.menu_y = list_y(s,h)+11
+        s.search = false
+        s.keyboard = 33
+        return true
+    }
+    let id = s.keyboard
+    s.keyboard = 0
+    if id != 0 && !s.search && (key == 13 || key == 32) {
+        for item in keyboard_targets(hits,s.menu) {
+            if item.id != id { continue }
+            s.mx = item.x+item.w/2
+            s.my = item.y+item.h/2
+            activate(mut s,hwnd,id,h,jobs)
+            if s.menu == 4 || s.menu == 6 { s.keyboard = 39 }
+            else if s.menu == 8 { s.keyboard = 85 }
+            else if s.menu == 1 || s.menu == 2 {
+                if id >= 40 && id <= 48 { s.keyboard = id }
+                else { s.keyboard = if s.menu == 1 { 47u64 } else { 33u64 } }
+            } else if id >= 40 && id <= 48 { s.keyboard = id }
+            return true
+        }
+        return true
+    }
+    key == 27 && id != 0 && s.menu == 0 && !s.search
+}

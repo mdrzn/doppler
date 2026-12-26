@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv const GROUP: u64 = 20_000_000
+
+priv fn split_groups(s: Screen) -> bool {
+    is_list(s) && !s.grouped && (s.host_width >= 2780 || (!s.wide && s.host_width >= 1800))
+}
+
+priv fn workspace_width(s: Screen, w: i32) -> i32 {
+    if !s.wide && !split_groups(s) { return w }
+    let ratio = if s.wide && split_groups(s) { 43i32 } else { 62i32 }
+    std.num.min(2100i32,std.num.max(1280i32,w*ratio/100))
+}
+
+priv fn group_capacity(s: Screen, h: i32, primary: bool) -> u64 {
+    let y = if primary { list_y(s,h) } else { SUBHEAD }
+    std.num.max(1i32,(h-y-36-FOOT)/row_height(s)).to_u64()
+}
+
+priv fn offset_limit(n: u64, count: u64) -> u64 {
+    if n > count { n-count } else { 0u64 }
+}
+
+priv fn use_group(mut s: Screen, i: u64) {
+    if i >= s.apps.len() { return }
+    let group = s.apps[i]
+    let key = group.name.clone()
+    let si = group.representative.source
+    let name = s.sources[si].name.clone()
+    if !s.group_back {
+        s.group_prev = s.query.text.clone()
+        s.group_scope = s.query.scope
+        s.group_origin = s.query.origin.clone()
+        s.from_panel = !s.grouped
+        if s.grouped { s.group_offset = s.offset }
+        s.group_back = true
+    }
+    s.query.tree = false
+    s.query.exact = true
+    s.query.text = move key
+    s.edit_at = s.query.text.len()
+    s.anchor = s.edit_at
+    s.grouped = false
+    s.picked = .None
+    s.search = false
+    s.query.scope = if si == 0 { 1u64 } else { 2u64 }
+    s.query.origin = move name
+    s.offset = 0
+    refresh(mut s)
+    if s.items.len() == 1 { let it = s.items[0]; select_item(mut s,it) }
+}
+
+priv fn back_to_groups(mut s: Screen) {
+    s.grouped = !s.from_panel
+    s.group_back = false
+    s.query.exact = false
+    s.query.text = s.group_prev.clone()
+    s.query.scope = s.group_scope
+    s.query.origin = s.group_origin.clone()
+    s.edit_at = s.query.text.len()
+    s.anchor = s.edit_at
+    s.offset = if s.grouped { s.group_offset } else { 0u64 }
+    s.picked = .None
+    s.search = false
+    refresh(mut s)
+}
+
+priv fn group_key(mut s: Screen, key: u64, h: i32) -> bool {
+    let n = s.apps.len()
+    if n == 0 { return false }
+    let count = group_capacity(s,h,true)
+    let at = if s.group_focus != 0 { s.group_focus-1 } else { std.num.min(s.offset,n-1) }
+    if key == 13 { use_group(mut s,at); return true }
+    if key == 33 { at -= std.num.min(at,count) }
+    else if key == 34 { at = std.num.min(n-1,at+count) }
+    else if key == 38 { if s.group_focus != 0 && at > 0 { at -= 1 } }
+    else if key == 40 { if s.group_focus != 0 { at = std.num.min(n-1,at+1) } }
+    else if key == 36 { at = 0 }
+    else if key == 35 { at = n-1 }
+    else { return false }
+    s.group_focus = at+1
+    s.search = false
+    if at < s.offset { s.offset = at }
+    if at >= s.offset+count { s.offset = at+1-count }
+    true
+}
+
+priv fn group_list(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons,
+    x: i32, top: i32, w: i32, primary: bool) needs { Win, IconApi } {
+    let count = group_capacity(s,c.h,primary)
+    let n = s.apps.len()
+    let limit = offset_limit(n,count)
+    let off = std.num.min(limit,if primary { s.offset } else { s.group_offset })
+    let step = row_height(s)
+    let small = w < 612
+    let names = ["Application",if small { "OS" } else { "Environment" },if small { "#" } else { "Count" },"CPU","I/O","Memory"]
+    let ids = [0u64,1,4,2,5,3]
+    let col = if small { [x,x+w-268,x+w-221,x+w-179,x+w-113,x+w-113,x+w] }
+        else if w < 850 { [x,x+w*34/100,x+w*55/100,x+w*66/100,x+w*80/100,x+w*80/100,x+w] }
+        else { [x,x+w*30/100,x+w*48/100,x+w*57/100,x+w*68/100,x+w*83/100,x+w] }
+    tile(c,x,top,w,34,7,PANEL)
+    for i in 0u64..6 {
+        let start = col[i]
+        let width = col[i+1]-start
+        if width == 0 { continue }
+        let key = ids[i]
+        let id = if key == 5 { 92u64 } else { 80+key }
+        let current = s.ranking == key
+        let right = i > 1
+        let aligned = if right { 2u32 } else { 0u32 }
+        let space = if current { 17i32 } else { 0i32 }
+        let pad = if i == 0 { 14i32 } else { 5i32 }
+        let end = if i == 5 { 25i32 } else { 6i32 }
+        if s.hovered == id { tile(c,start,top,width,34,6,HOVER) }
+        label(c,start+pad,top,width-pad-end-space,34,names[i],2,if current { PAPER } else { SOFT },aligned)
+        if current {
+            let arrow = if right { start+width-end-13 } else { start+pad+measure(c,names[i],2)+5 }
+            let up = (key < 2) != s.rank_reverse
+            symbol(c,14,arrow,top,14,34,if up { 0xe74au16 } else { 0xe74bu16 },RED)
+        }
+        target(mut hits,id,start,top,width,34)
+    }
+    for i in off..std.num.min(n,off+count) {
+        let g = s.apps[i]
+        let it = g.representative
+        let src = s.sources[it.source]
+        let y = top+36+(i-off).to_i32()*step
+        let mid = y+step/2
+        let id = GROUP+i
+        let current = if primary { s.group_focus == i+1 } else {
+            s.query.exact && s.query.text == g.name && s.query.origin == src.name && (it.source == 0) == (s.query.scope == 1)
+        }
+        if current {
+            tile(c,x,y,w,step,6,0x332427)
+            tile(c,x,y+6,3,step-12,2,RED)
+        } else if id == s.hovered { tile(c,x,y,w,step,6,HOVER) }
+        else { hairline(c,x+10,y+step-1,w-20,0x202229) }
+        let sz = if s.prefs.compact { 18i32 } else { 22i32 }
+        process_mark(c,src.rows[it.index],it.source == 0,x+14,mid-sz/2,sz,mut icons)
+        label(c,x+sz+25,y,col[1]-x-sz-32,step,g.name,0,PAPER,0)
+        environment(c,col[1]+5,mid-12,col[2]-col[1]-10,src.name,it.source == 0)
+        label(c,col[2]+3,y,col[3]-col[2]-9,step,"${g.count}",7,SOFT,2)
+        let cpu = if g.restricted == g.count { "—" } else { "${num1(g.cpu)}%" }
+        label(c,col[3]+3,y,col[4]-col[3]-9,step,cpu,8,if g.cpu >= 1.0 { RED } else { SOFT },2)
+        if col[5] > col[4] {
+            let io = if g.io_count == 0 { "—" } else if g.io_count < g.count { "≥ ${rate(g.io)}" } else { rate(g.io) }
+            label(c,col[4]+3,y,col[5]-col[4]-9,step,io,6,if g.io >= 1048576.0 { AMBER } else { SOFT },2)
+        }
+        label(c,col[5]+3,y,col[6]-col[5]-28,step,mem(g.memory),8,PAPER,2)
+        symbol(c,14,col[6]-20,y,15,step,0xe76c,if s.hovered == id { PAPER } else { FAINT })
+        target(mut hits,id,x,y,w,step)
+    }
+    if n == 0 {
+        let info = if !s.query.exact && !model.valid_search(s.query.text) { "Check the filter value" } else { "No applications match this filter" }
+        label(c,x,top+36,w,c.h-top-36-FOOT,info,0,SOFT,1)
+    }
+    if primary { scrollbar(c,s,mut hits,x+w+8,top+36,n,count) }
+    else if n > count {
+        let height = c.h-FOOT-top-36
+        let thumb = thumb_height(height,n,count)
+        let shift = (height-thumb)*off.to_i32()/limit.to_i32()
+        let active = s.hovered == 73 || (s.dragging && s.drag_apps)
+        tile(c,x+w+6,top+36+shift,if active { 7i32 } else { 5i32 },thumb,2,if active { MUTED } else { 0x555966u32 })
+        target(mut hits,73,x+w+1,top+36,15,height)
+    }
+    hairline(c,x,c.h-FOOT,w,EDGE)
+    let note = if small { "Select an app to see its processes" } else { "Select an application to see its processes. Shared memory can be counted more than once." }
+    label(c,x,c.h-FOOT,w-128,FOOT,note,11,MUTED,0)
+    label(c,x+w-124,c.h-FOOT,124,FOOT,"$n applications",11,MUTED,2)
+}
+
+priv fn panels_start(s: Screen, w: i32) -> i32 {
+    let left = workspace_width(s,w)
+    if !split_groups(s) { return left }
+    if !s.wide { return w }
+    left+std.num.max(650i32,(w-left)*43/100)
+}
+
+priv fn group_summary(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let x = main_x(c.w)
+    let y = SUBHEAD
+    let w = c.w-x-gap(c.w)
+    let totals = model.groups(s.sources,s.items,3,false)
+    let compact = w < 690
+    let col = if compact { 92i32 } else { std.num.min(190i32,w/6) }
+    let columns = if compact { 2i32 } else if w < 926 { 3i32 } else { 4i32 }
+    let first = x+w-columns*col
+    card(c,x,y,w,104,10,PANEL,EDGE)
+    let back = if s.from_panel { "Back to processes" } else { "All applications" }
+    symbol(c,14,x+11,y+7,24,24,0xe72b,RED)
+    label(c,x+39,y+7,first-x-48,24,back,8,if s.hovered == 49 { PAPER } else { RED },0)
+    target(mut hits,49,x+9,y+3,first-x-12,32)
+    let indent = 17i32
+    if !totals.is_empty() {
+        let it = totals[0].representative
+        let row = s.sources[it.source].rows[it.index]
+        process_mark(c,row,it.source == 0,x+18,y+47,32,mut icons)
+        indent = 62
+    }
+    label(c,x+indent,y+37,first-x-indent-8,28,s.query.text,4,PAPER,0)
+    label(c,x+indent,y+64,first-x-indent-8,22,s.query.origin,8,source_color(s.query.origin,s.query.scope == 1),0)
+    let cpu = if totals.is_empty() || totals[0].restricted == totals[0].count { "—" } else { "${num1(totals[0].cpu)}%" }
+    let ram = if totals.is_empty() { "—" } else { mem(totals[0].memory) }
+    let io = if totals.is_empty() || totals[0].io_count == 0 { "—" }
+        else if totals[0].io_count < totals[0].count { "≥ ${rate(totals[0].io)}" } else { rate(totals[0].io) }
+    let labels = ["Processes","Total CPU","Memory","I/O"]
+    let values = ["${s.items.len()}",cpu,ram,io]
+    let colors = [PAPER,RED,ICE,AMBER]
+    for j in 0i32..columns {
+        let k = if compact { (j+1).to_u64() } else { j.to_u64() }
+        let a = first+j*col
+        divider(c,a,y+21,62,EDGE)
+        label(c,a+5,y+21,col-10,23,labels[k],2,SOFT,1)
+        let font = if compact { 1u64 } else if measure(c,values[k],10) > col-12 { 12u64 } else { 10u64 }
+        label(c,a+4,y+43,col-8,33,values[k],font,colors[k],1)
+    }
+}
+
+// Additional panes are drawn only when the corresponding data stays
+// readable next to the process table, including an open inspector.
+priv fn workspace_panels(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let border = panels_start(s,c.full)
+    let x = c.w+24
+    if split_groups(s) {
+        divider(c,c.w,BAR,c.h-BAR,EDGE)
+        let width = border-c.w-48
+        label(c,x,BAR,width-120,SUBHEAD-BAR,"Applications",4,PAPER,0)
+        label(c,border-170,BAR,145,SUBHEAD-BAR,"${s.apps.len()} groups",6,MUTED,2)
+        group_list(c,s,mut hits,mut icons,x,SUBHEAD,width,false)
+    }
+    if !s.wide { return }
+    divider(c,border,BAR,c.h-BAR,EDGE)
+    let a = border+24
+    let width = c.full-a-24
+    label(c,a,BAR,width-189,SUBHEAD-BAR,"Performance",4,PAPER,0)
+    sample_control(c,s,mut hits,c.full-24,67)
+    let across = if width >= 735 { 2i32 } else { 1i32 }
+    let down = 6/across
+    let available = c.h-SUBHEAD-22
+    let height = (available+12)/down-12
+    for i in 0u64..6 {
+        let index = i.to_i32()%across
+        let left = a+index*(width+12)/across
+        let span = a+(index+1)*(width+12)/across-12-left
+        let y = SUBHEAD+(height+12)*(i.to_i32()/across)
+        chart_card(c,s,mut hits,i,left,y,span,height,false)
+    }
+}

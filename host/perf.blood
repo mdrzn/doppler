@@ -92,6 +92,9 @@ priv fn pdh_sum(buffer: Vec<u64>, count: u64, gpu: bool) -> Option<f64> needs { 
         let status = (buffer[3 * i + 1] & 0xffff_ffff).to_u32()
         let value = std.f64.from_bits(buffer[3 * i + 2])
         if !pdh_valid(status, value) { continue }
+        // Most GPU counters are idle. Once a real instance is known to
+        // exist, zero cannot change either the sum or the busiest engine.
+        if any && value == 0.0 { continue }
         let name = pdh_name(buffer[3 * i])
         if name.is_empty() || name == "_Total" { continue }
         if gpu {

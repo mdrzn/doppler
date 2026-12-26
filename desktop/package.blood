@@ -1,6 +1,6 @@
 Package {
     name: "desktop"
-    version: "0.1.0"
+    version: "0.2.0"
     windows: Windows {
         icon: "doppler.ico"
         product: "Doppler"
@@ -12,20 +12,33 @@ Package {
     entry: "desktop.main"
     deps: [Dep { name: "model" }, Dep { name: "host", allow_ffi: true }]
     ffi: Ffi { symbols: [
-            "BitBlt", "CreateCompatibleBitmap", "CreateCompatibleDC", "CreateFontW",
-            "CreatePen", "CreateWindowExW", "DefWindowProcW", "DeleteDC",
-            "DeleteObject", "DestroyWindow", "DispatchMessageW", "DrawTextW",
-            "DwmSetWindowAttribute", "Ellipse", "FillRect", "GetClassLongPtrW",
-            "GetClientRect", "GetDC", "GetDpiForSystem", "GetDpiForWindow",
-            "GetKeyState", "GetMessageW", "GetModuleHandleW", "GetStockObject",
-            "GetSystemMetrics", "GetTickCount64", "IsIconic", "IsWindowVisible",
-            "LineTo", "LoadCursorW", "LoadIconW", "MessageBoxW",
-            "MoveToEx", "PostMessageW", "PostQuitMessage", "RegisterClassW",
-            "ReleaseCapture", "ReleaseDC", "RoundRect", "SelectObject",
-            "SetBkMode", "SetCapture", "SetDCBrushColor", "SetForegroundWindow",
-            "SetProcessDpiAwarenessContext", "SetTextColor", "SetTimer", "SetWindowPos",
-            "Shell_NotifyIconW", "ShowWindow", "Sleep", "TranslateMessage",
-            "ValidateRect", "doppler_proc", "lstrcpynW"
+            "BitBlt", "CloseClipboard", "CloseHandle", "CopyRect",
+            "CreateCompatibleBitmap", "CreateCompatibleDC", "CreateFontW", "CreateWindowExW",
+            "DefWindowProcW", "DeleteDC", "DeleteObject", "DestroyIcon",
+            "DestroyWindow", "DispatchMessageW", "DrawIconEx", "DrawTextW",
+            "DwmExtendFrameIntoClientArea", "DwmSetWindowAttribute", "EmptyClipboard", "FillRect",
+            "GdipAddPathArc", "GdipAddPathBezier", "GdipAddPathLine", "GdipClosePathFigure",
+            "GdipCreateFromHDC", "GdipCreateLineBrushFromRectI", "GdipCreatePath", "GdipCreatePen1",
+            "GdipCreateSolidFill", "GdipDeleteBrush", "GdipDeleteGraphics", "GdipDeletePath",
+            "GdipDeletePen", "GdipDrawPath", "GdipFillEllipse", "GdipFillPath",
+            "GdipScaleWorldTransform", "GdipSetPenLineCap197819", "GdipSetPenLineJoin", "GdipSetPixelOffsetMode",
+            "GdipSetSmoothingMode", "GdiplusShutdown", "GdiplusStartup", "GetClassLongPtrW",
+            "GetClientRect", "GetClipboardData", "GetDC", "GetDpiForSystem",
+            "GetDpiForWindow", "GetDriveTypeW", "GetFileAttributesW", "GetKeyState",
+            "GetMessageW", "GetModuleHandleW", "GetProcessTimes", "GetStockObject",
+            "GetSystemMetrics", "GetTextExtentPoint32W", "GetTickCount64", "GetWindowLongPtrW",
+            "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalSize",
+            "GlobalUnlock", "IntersectClipRect", "InvalidateRect", "IsIconic",
+            "IsWindowVisible", "IsZoomed", "LoadCursorW", "LoadIconW",
+            "MessageBoxW", "OpenClipboard", "OpenProcess", "PostMessageW",
+            "PostQuitMessage", "QueryFullProcessImageNameW", "RegisterClassW", "ReleaseCapture",
+            "ReleaseDC", "RestoreDC", "SHDefExtractIconW", "SaveDC",
+            "ScreenToClient", "SelectObject", "SetBkMode", "SetCapture",
+            "SetClipboardData", "SetCursor", "SetDCBrushColor", "SetForegroundWindow",
+            "SetProcessDpiAwarenessContext", "SetRect", "SetTextColor", "SetTimer",
+            "SetWindowLongPtrW", "SetWindowPos", "Shell_NotifyIconW", "ShowWindow",
+            "Sleep", "TrackMouseEvent", "TranslateMessage", "ValidateRect",
+            "doppler_proc", "lstrcpynW", "memcpy", "memmove"
         ]
-        windows: Link { libs: ["user32", "gdi32", "dwmapi", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+        windows: Link { libs: ["user32", "gdi32", "dwmapi", "shell32", "gdiplus"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
 }

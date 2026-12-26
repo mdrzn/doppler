@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Hit cells follow glyph widths and carry UTF-8 byte offsets, including
+// for supplementary characters that occupy two UTF-16 code units.
+priv const CARET: u64 = 400
+
+priv fn is_caret(id: u64) -> bool { id >= CARET && id <= CARET+CLIP_QUERY_BYTES }
+
+priv fn caret_cells(c: Canvas, mut hits: Vec<Hit>, text: str, origin: i32,
+    start: i32, right: i32, y: i32) needs { Win } {
+    if text.len() > CLIP_QUERY_BYTES { return }
+    let a = start
+    let pos = 0u64
+    let prev = 0i32
+    while pos < text.len() {
+        let next = next_char(text,pos)
+        let width = measure(c,text[0..next],0)
+        let cut = std.num.min(right,origin+(prev+width)/2)
+        if cut > a {
+            target(mut hits,CARET+pos,a,y,cut-a,35)
+            a = cut
+        }
+        if a >= right { return }
+        pos = next
+        prev = width
+    }
+    if right > a { target(mut hits,CARET+pos,a,y,right-a,35) }
+}
+
+priv fn caret_at(hits: Vec<Hit>, x: i32) -> Option<u64> {
+    let last: Option<u64> = .None
+    for cell in hits {
+        if !is_caret(cell.id) { continue }
+        if x < cell.x+cell.w { return .Some(cell.id-CARET) }
+        last = .Some(cell.id-CARET)
+    }
+    last
+}
+
+priv fn point_cursor(mut s: Screen, pos: u64, extend: bool) {
+    s.edit_at = s.query.text.floor_char_boundary(std.num.min(pos,s.query.text.len()))
+    if !extend { s.anchor = s.edit_at }
+    s.search = true
+    s.caret_on = true
+    s.blink = 0
+    s.high = 0
+}
+
+priv fn search_box(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32) needs { Win } {
+    let edge = if s.search { RED } else if s.hovered == 10 || is_caret(s.hovered) { 0x4c515eu32 } else { BORDER }
+    card(c,x,y,w,35,8,if s.search { BG } else { PANEL },edge)
+    glyph(c,x+6,y,30,35,0xe721,if s.search { RED } else { MUTED })
+    let start = x+38
+    target(mut hits,10,x,y,w,35)
+    let text = s.query.text
+    if text == "" && !s.search {
+        label(c,start,y,w-45,35,if w < 205 { "Search" } else { "Search processes" },6,MUTED,0)
+        if w >= 220 {
+            card(c,x+w-56,y+7,47,21,5,INPUT,BORDER)
+            label(c,x+w-56,y+7,47,21,"Ctrl F",11,SOFT,1)
+        }
+        return
+    }
+    let right = x+w-34
+    let at = std.num.min(s.edit_at,text.len())
+    let anchor = std.num.min(s.anchor,text.len())
+    let pos = measure(c,text[0..at],0)
+    let tail = measure(c,text[0..anchor],0)
+    let origin = if s.search { std.num.min(start,right-pos-2) } else { start }
+    caret_cells(c,mut hits,text,origin,start,right,y)
+    let clip = rect(c,start,y,right-start,35)
+    let saved = Win.save_dc(c.dc)
+    let _ = Win.clip(c.dc,clip.l,clip.t,clip.r,clip.b)
+    if s.search && anchor != at {
+        let a = std.num.min(pos,tail)
+        fill(c,origin+a,y+7,std.num.max(pos,tail)-a,21,0x6a373b)
+    }
+    label(c,origin,y,if s.search { 8000i32 } else { right-start },35,text,0,PAPER,0)
+    if s.search && s.caret_on { fill(c,origin+pos,y+8,1,19,PAPER) }
+    let _ = Win.restore_dc(c.dc,saved)
+    if text != "" {
+        symbol(c,14,x+w-32,y,30,35,0xe711,if s.hovered == 16 { PAPER } else { SOFT })
+        target(mut hits,16,x+w-32,y,32,35)
+    }
+}
+
+priv fn max_value(values: Vec<f64>, low: f64) -> f64 {
+    let v = low
+    for sample in values { v = std.num.max(sample,v) }
+    v
+}
+
+priv fn detail_kv(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32, h: i32, name: str, value: str, id: u64) needs { Win } {
+    if id != 0 && s.hovered == id { tile(c,x-7,y,w+14,h,6,HOVER) }
+    let extra = if id == 0 { 0i32 } else { 20i32 }
+    label(c,x,y,76,h,name,6,MUTED,0)
+    let link = id == 34 || id == 76
+    label(c,x+76,y,w-76-extra,h,value,8,if link { ICE } else { PAPER },2)
+    if id != 0 {
+        symbol(c,14,x+w-14,y,14,h,if link { 0xe8a7u16 } else { 0xe8c8u16 },if s.hovered == id { PAPER } else { MUTED })
+        target(mut hits,id,x-7,y,w+14,h)
+    }
+}
+
+priv fn variation(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32, cpu: bool, value: str, values: Vec<f64>) needs { Win } {
+    let id = if cpu { 301u64 } else { 302u64 }
+    let col = if cpu { RED } else { ICE }
+    let name = if cpu { "CPU" } else { "Memory" }
+    let peak = max_value(values,0.0)
+    let scale = std.num.max(peak,0.2)*1.12
+    let n = values.len()
+    let stat = if cpu { "${num1(peak)}%" } else { mem(peak.to_u64()) }
+    let note = if n > 1 { "Peak  $stat" } else { "" }
+    let displayed = value.clone()
+    hairline(c,x,y+65,w,EDGE)
+    graph(c,values,x+1,y+29,w-4,36,col,60,scale,true,1.55)
+    if n > 1 {
+        target(mut hits,id,x,y+25,w,44)
+        if s.hovered == id && s.menu == 0 {
+            let width = (w-4).to_u64()
+            let pos = std.num.min(w-4,std.num.max(0i32,s.mx-x-1)).to_u64()
+            let j = (pos*(n-1)+width/2)/width
+            let sample = values[j]
+            let a = x+1+(j*width/(n-1)).to_i32()
+            let b = y+65-(36.0*sample/scale).to_i32()
+            let age = n-1-j
+            note = if age == 0 { "Latest" } else if age == 1 { "1 sample ago" } else { "$age samples ago" }
+            displayed = if cpu { "${num1(sample)}%" } else { mem(sample.to_u64()) }
+            divider(c,a,y+27,39,SOFT)
+            dot(c,a-4,b-4,8,RAIL)
+            dot(c,a-2,b-2,4,col)
+        }
+    }
+    label(c,x,y,60,24,name,2,MUTED,0)
+    let start = measure(c,name,2)+10
+    let end = w-measure(c,displayed,1)-8
+    label(c,x+start,y,end-start,24,note,11,if s.hovered == id { col } else { MUTED },0)
+    label(c,x+end,y,w-end,24,displayed,1,PAPER,2)
+}
+
+priv fn inspector(c: Canvas, s: Screen, it: model.Item, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let src = s.sources[it.source]
+    let r = src.rows[it.index]
+    let a = c.w-pane_width(c.w)
+    let top = if c.h >= 530 { list_y(s,c.h)-5 } else { BAR }
+    let panel = c.h-top
+    let w = c.w-a-40
+    let x = a+20
+    let pinned = key_in(s,it,s.pinned) is .Some(_)
+    if a < main_x(c.w)+table_width(s,c.w) {
+        shade(c,side(c.w),top,a-side(c.w),c.h-top,0x54000000)
+        target(mut hits,32,side(c.w),top,a-side(c.w),c.h-top)
+    }
+    fill(c,a,top,c.w-a,c.h-top,RAIL)
+    divider(c,a,top,panel,EDGE)
+    hairline(c,a,top,c.w-a,EDGE)
+    target(mut hits,0,a,top,c.w-a,panel)
+    label(c,x,top+8,w-75,32,"Process details",8,SOFT,0)
+    tool(c,s,mut hits,33,c.w-81,top+8,30,0xe718,pinned)
+    tool(c,s,mut hits,32,c.w-45,top+8,30,0xe711,false)
+    let y = top+54
+    process_mark(c,r,it.source == 0,x,y,36,mut icons)
+    label(c,x+49,y-5,w-49,25,r.name,12,PAPER,0)
+    label(c,x+49,y+19,w-49,20,src.name,6,source_color(src.name,it.source == 0),0)
+    target(mut hits,36,x,y-5,w,48)
+    let base = top+113
+    hairline(c,x,base,w,EDGE)
+    let cursor = base+10
+    let blocked = r.state == "Restricted"
+    let cpu = if blocked { "—" } else { "${num1(r.cpu)}%" }
+    if panel >= 530 && !blocked {
+        variation(c,s,mut hits,x,cursor,w,true,cpu,s.cpu_line)
+        variation(c,s,mut hits,x,cursor+76,w,false,mem(r.memory),s.mem_line)
+        hairline(c,x,cursor+160,w,EDGE)
+        cursor += 170
+    } else {
+        label(c,x,cursor,w/2,32,"CPU   $cpu",8,RED,0)
+        label(c,x+w/2-20,cursor,w/2+20,32,mem(r.memory),8,ICE,2)
+        cursor += 37
+    }
+    let step = if panel < 630 { 29i32 } else { 34i32 }
+    detail_kv(c,s,mut hits,x,cursor,w,step,"PID","${r.pid}",35)
+    let parent = parent_item(s,it)
+    if parent is .Some(p) {
+        let target_row = src.rows[p.index]
+        detail_kv(c,s,mut hits,x,cursor+step,w,step,"Parent",target_row.name,34)
+    } else { detail_kv(c,s,mut hits,x,cursor+step,w,step,"Parent",if r.ppid == 0 { "—" } else { "${r.ppid}" },0) }
+    cursor += step*2
+    let children = child_count(s,it)
+    if children != 0 {
+        detail_kv(c,s,mut hits,x,cursor,w,step,"Children","$children",76)
+        cursor += step
+    }
+    detail_kv(c,s,mut hits,x,cursor,w,step,"Threads","${r.threads}",0)
+    cursor += step
+    if cursor+2*step < c.h-70 {
+        let status = if r.state != "" { r.state } else { "Active" }
+        detail_kv(c,s,mut hits,x,cursor,w,step,"Status",status,0)
+        cursor += step
+    }
+    if cursor+step < c.h-68 {
+        if r.io_read >= 0.0 && r.io_write >= 0.0 {
+            let a = rate(r.io_read)
+            let b = rate(r.io_write)
+            if cursor+2*step+65 < c.h-68 {
+                detail_kv(c,s,mut hits,x,cursor,w,step,"Read",a,0)
+                cursor += step
+                detail_kv(c,s,mut hits,x,cursor,w,step,"Write",b,0)
+            } else {
+                label(c,x,cursor,w/2,step,"Read   $a",2,AMBER,0)
+                label(c,x+w/2,cursor,w/2,step,"Write   $b",2,MINT,2)
+            }
+        } else {
+            detail_kv(c,s,mut hits,x,cursor,w,step,"I/O","Unavailable",0)
+        }
+        cursor += step
+    }
+    cursor += 7
+    if r.project != "" && cursor+step < c.h-68 {
+        detail_kv(c,s,mut hits,x,cursor,w,step,"Project",r.project,37)
+    } else if it.source == 0 && !blocked && cursor+53 < c.h-70 {
+        let slot = image_slot(mut icons,r)
+        let path = icons.images[slot].path
+        if path != "" {
+            label(c,x,cursor,w-26,20,"Executable",2,MUTED,0)
+            symbol(c,14,x+w-14,cursor,14,20,0xe8c8,if s.hovered == 37 { PAPER } else { MUTED })
+            let b = rect(c,x,cursor+22,w,25)
+            let _ = Win.select(c.dc,c.fonts[6])
+            let _ = Win.ink(c.dc,rgb(SOFT))
+            let _ = Win.text(c.dc,wide(path).view_of(),-1,mut b,0x4824)
+            target(mut hits,37,x,cursor,w,49)
+        }
+    }
+    hairline(c,a,c.h-68,c.w-a,EDGE)
+    if r.can_end {
+        let bg = if s.hovered == 30 { 0x573031u32 } else { 0x382427u32 }
+        card(c,x,c.h-51,w-44,34,7,bg,0x633336)
+        label(c,x,c.h-51,w-44,34,if it.source == 0 { "End task" } else { "Send SIGTERM" },8,0xff9187,1)
+        target(mut hits,30,x,c.h-51,w-44,34)
+    } else {
+        glyph(c,x,c.h-51,18,34,0xe72e,MUTED)
+        label(c,x+27,c.h-51,w-72,34,"Read only",8,SOFT,0)
+    }
+    card(c,x+w-34,c.h-51,34,34,7,if s.hovered == 38 { HOVER } else { PANEL },BORDER)
+    glyph(c,x+w-34,c.h-51,34,34,0xe712,PAPER)
+    target(mut hits,38,x+w-34,c.h-51,34,34)
+}
+
+priv fn shade(c: Canvas, x: i32, y: i32, w: i32, h: i32, argb: u32) needs { Win } {
+    if w <= 0 || h <= 0 { return }
+    let p = rounded_path(x.to_f32(),y.to_f32(),w.to_f32(),h.to_f32(),0.1)
+    paint_gradient(c,p,y,h,argb,argb)
+    let _ = Win.free_path(p)
+}

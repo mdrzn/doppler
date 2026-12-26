@@ -8,6 +8,8 @@ priv struct Preferences {
     priv tray: bool = false
     priv wsl: bool = true
     priv alerts: bool = false
+    priv compact: bool = false
+    priv summary: bool = true
 }
 
 priv struct Pick {
@@ -26,18 +28,62 @@ priv struct Screen {
     priv items: Vec<model.Item> = []
     priv prefs: Preferences = Preferences {}
     priv page: u64 = 0
+    priv menu: u64 = 0
+    priv keyboard: u64 = 0
+    priv edit_at: u64 = 0
+    priv anchor: u64 = 0
+    priv caret_on: bool = true
+    priv blink: u64 = 0
+    priv pressed: u64 = 0
+    priv hover_at: u64 = 0
+    priv tip: bool = false
+    priv mx: i32 = 0
+    priv my: i32 = 0
+    priv menu_x: i32 = 0
+    priv menu_y: i32 = 0
+    priv grip: i32 = 0
+    priv wheel: i32 = 0
+    priv overview: u64 = 0
+    priv span: u64 = 60
+    priv wide: bool = false
+    priv trends: Vec<Trends> = []
+    priv peak_ram: u64 = 1
+    priv apps: Vec<model.Group> = []
+    priv grouped: bool = false
+    priv ranking: u64 = 3
+    priv rank_reverse: bool = false
+    priv group_offset: u64 = 0
+    priv group_back: bool = false
+    priv group_prev: str = ""
+    priv group_origin: str = ""
+    priv group_scope: u64 = 0
+    priv from_panel: bool = false
+    priv group_focus: u64 = 0
+    priv host_width: i32 = 0
+    priv cpu_line: Vec<f64> = []
+    priv mem_line: Vec<f64> = []
+    priv folds: Vec<Pick> = []
+    priv pinned: Vec<Pick> = []
+    priv logs: Vec<str> = []
+    priv log_at: u64 = 0
+    priv log_name: str = ""
+    priv requested: str = ""
+    priv elapsed: Vec<Vec<u64>> = []
     priv offset: u64 = 0
     priv picked: Option<Pick> = .None
     priv container_id: str = ""
     priv paused: bool = false
     priv search: bool = false
     priv waiting: bool = true
+    priv win_busy: bool = false
     priv wsl_busy: bool = false
     priv docker_busy: bool = false
     priv docker_loaded: bool = false
     priv controlling: bool = false
     priv high: u16 = 0
     priv dragging: bool = false
+    priv drag_apps: bool = false
+    priv selecting: bool = false
     priv tray_live: bool = false
     priv hovered: u64 = 0
     priv last_win: u64 = 0
@@ -58,6 +104,10 @@ priv fn pick(s: Screen, it: model.Item) -> Pick {
 
 priv fn selected(s: Screen, it: model.Item) -> bool {
     let .Some(key) = s.picked else { return false }
+    matches_key(s,it,key)
+}
+
+priv fn matches_key(s: Screen, it: model.Item, key: Pick) -> bool {
     let source = s.sources[it.source]
     let row = source.rows[it.index]
     key.linux == (it.source != 0) && key.origin == source.name && key.pid == row.pid && key.stamp == row.stamp && key.name == row.name
@@ -71,12 +121,37 @@ priv fn selected_row(s: Screen) -> Option<model.Item> {
 priv fn refresh(mut s: Screen) {
     s.query.agents = s.page == 2
     s.items = model.visible(s.sources, s.query)
-    if selected_row(s) is .None { s.picked = .None }
+    if s.grouped || split_groups(s) {
+        if s.group_back && split_groups(s) {
+            let original = model.Query { scope: s.group_scope, origin: s.group_origin.clone(),
+                text: s.group_prev.clone(), agents: s.query.agents }
+            s.apps = model.groups(s.sources,model.visible(s.sources,original),s.ranking,s.rank_reverse)
+        } else { s.apps = model.groups(s.sources,s.items,s.ranking,s.rank_reverse) }
+        s.group_focus = std.num.min(s.group_focus,s.apps.len())
+    }
+    fold_items(mut s)
+    s.peak_ram = 1
+    for it in s.items {
+        s.peak_ram = std.num.max(s.peak_ram,s.sources[it.source].rows[it.index].memory)
+    }
+    if selected_row(s) is .None {
+        s.picked = .None
+        if s.menu == 2 || s.menu == 4 { s.menu = 0 }
+    }
     if s.offset >= s.items.len() { s.offset = 0 }
 }
 
 priv fn toggle_page(mut s: Screen, page: u64) {
+    s.keyboard = 0
+    s.grouped = false
+    s.group_offset = 0
+    s.group_focus = 0
+    s.group_back = false
     s.page = page
+    s.menu = 0
+    s.folds.clear()
+    s.edit_at = 0
+    s.anchor = 0
     s.query = model.Query { tree: page == 2 }
     s.offset = 0
     s.picked = .None
@@ -126,26 +201,43 @@ priv fn append_point(mut line: Vec<f64>, point: f64) {
     line.push(point)
 }
 
-priv fn record(mut s: Screen) {
-    let h = s.perf
-    let gi = guest_index(s)
-    let guest = if gi != 0 { share(s.sources[gi]) } else { 0.0 }
-    let points: Vec<f64> = [s.sources[0].cpu, share(s.sources[0]), guest, std.num.max(0.0, h.gpu),
-        h.disk_read, h.disk_write, h.received, h.sent]
-    if s.history.len() == 0 {
-        for _ in 0u64..8 { s.history.push([]) }
+priv fn add_sample(mut s: Screen, index: u64, value: f64, now: u64) {
+    if s.history.is_empty() {
+        for _ in 0u64..8 { s.history.push([]); s.elapsed.push([]) }
     }
+    append_point(mut s.history[index],value)
+    if s.elapsed[index].len() >= 60 { let _ = s.elapsed[index].remove(0) ?? 0 }
+    s.elapsed[index].push(now)
+}
+
+// Guest and host updates have independent clocks. Duplicating the last
+// guest value on every Windows tick would inflate the sample count.
+priv fn record_guest(mut s: Screen, now: u64) {
+    let gi = guest_index(s)
     let src = if gi != 0 { s.sources[gi].name.clone() } else { "" }
     if src != s.guest_name {
         s.guest_name = move src
-        s.history[2] = []
+        if s.history.len() > 2 {
+            s.history[2].clear()
+            s.elapsed[2].clear()
+        }
     }
+    if gi == 0 { return }
+    let point = share(s.sources[gi])
+    add_sample(mut s,2,point,now)
+}
+
+priv fn record(mut s: Screen) {
+    let h = s.perf
+    let points: Vec<f64> = [s.sources[0].cpu, share(s.sources[0]), 0.0, std.num.max(0.0, h.gpu),
+        h.disk_read, h.disk_write, h.received, h.sent]
+    let now = s.last_win
     for i in 0u64..8 {
-        if i == 2 && gi == 0 { continue }
+        if i == 2 { continue }
         if i == 3 && h.gpu < 0.0 { continue }
         if (i == 4 || i == 5) && !h.disk_ok { continue }
         if i >= 6 && !h.net_ok { continue }
-        append_point(mut s.history[i],points[i])
+        add_sample(mut s,i,points[i],now)
     }
 }
 
@@ -160,6 +252,10 @@ priv fn settings() -> Preferences needs { std.sys.Env, std.sys.Fs } {
     if path == "" { return Preferences {} }
     let .Ok(data) = try std.sys.Fs.read_regular_bounded(path, 8192) else { return Preferences {} }
     let .Ok(text) = try std.text.from_utf8_slice(data.view_of()) else { return Preferences {} }
+    read_preferences(text)
+}
+
+priv fn read_preferences(text: str) -> Preferences {
     let .Ok(v) = try std.json.decode<Preferences>(text) else { return Preferences {} }
     if v.interval != 1000 && v.interval != 2000 && v.interval != 5000 { v.interval = 2000 }
     v
@@ -174,4 +270,96 @@ priv fn save_settings(p: Preferences) -> bool needs { std.sys.Env, std.sys.Fs } 
         std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(p)))?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+// A process may disappear between any two UI messages. Pinned tasks,
+// collapsed subtrees and the inspector all use the same birth identity.
+priv fn find_key(s: Screen, key: Pick) -> Option<model.Item> {
+    for i in 0..s.sources.len() {
+        let src = s.sources[i]
+        if (i != 0) != key.linux || src.name != key.origin { continue }
+        for j in 0..src.rows.len() {
+            let it = model.Item { source: i, index: j }
+            if matches_key(s,it,key) { return .Some(it) }
+        }
+    }
+    .None
+}
+
+priv fn key_in(s: Screen, it: model.Item, keys: Vec<Pick>) -> Option<u64> {
+    for j in 0..keys.len() { if matches_key(s,it,keys[j]) { return .Some(j) } }
+    .None
+}
+
+priv fn has_children(s: Screen, index: u64) -> bool {
+    let it = s.items[index]
+    (index+1 < s.items.len() && s.items[index+1].depth > it.depth) || key_in(s,it,s.folds) is .Some(_)
+}
+
+priv fn prune(mut s: Screen) {
+    let n = s.pinned.len()
+    for i in 0..n {
+        let k = n-1-i
+        if find_key(s,s.pinned[k]) is .None { discard_pick(mut s.pinned,k) }
+    }
+    let m = s.folds.len()
+    for i in 0..m {
+        let k = m-1-i
+        if find_key(s,s.folds[k]) is .None { discard_pick(mut s.folds,k) }
+    }
+}
+
+priv fn discard_pick(mut keys: Vec<Pick>, index: u64) {
+    if (try keys.remove(index)) is .Err(_) { return }
+}
+
+priv fn fold_items(mut s: Screen) {
+    if !s.query.tree || !s.query.text.is_empty() || s.folds.is_empty() { return }
+    let kept: Vec<model.Item> = []
+    let hidden = std.u64.MAX
+    for it in s.items {
+        if it.depth > hidden { continue }
+        kept.push(it)
+        hidden = if key_in(s,it,s.folds) is .Some(_) { it.depth } else { std.u64.MAX }
+    }
+    s.items = move kept
+}
+
+priv fn select_item(mut s: Screen, it: model.Item) {
+    if selected(s,it) { return }
+    s.picked = .Some(pick(s,it))
+    s.cpu_line = trend_values(s,it,true)
+    s.mem_line = trend_values(s,it,false)
+    if s.cpu_line.is_empty() { sample_pick(mut s) }
+}
+
+priv fn sample_pick(mut s: Screen) {
+    let .Some(it) = selected_row(s) else { return }
+    let row = s.sources[it.source].rows[it.index]
+    if row.state == "Restricted" { return }
+    append_point(mut s.cpu_line,row.cpu)
+    append_point(mut s.mem_line,row.memory.to_f64())
+}
+
+priv fn parent_item(s: Screen, it: model.Item) -> Option<model.Item> {
+    let rows = s.sources[it.source].rows
+    let row = rows[it.index]
+    if row.ppid == 0 || row.pid == row.ppid { return .None }
+    for i in 0..rows.len() {
+        if rows[i].pid == row.ppid && (row.stamp == 0 || rows[i].stamp <= row.stamp) {
+            return .Some(model.Item { source: it.source, index: i })
+        }
+    }
+    .None
+}
+
+priv fn child_count(s: Screen, it: model.Item) -> u64 {
+    let rows = s.sources[it.source].rows
+    let row = rows[it.index]
+    let count = 0u64
+    for candidate in rows {
+        if candidate.ppid == row.pid && candidate.pid != row.pid &&
+            (candidate.stamp == 0 || row.stamp <= candidate.stamp) { count += 1 }
+    }
+    count
 }

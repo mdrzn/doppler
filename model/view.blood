@@ -16,6 +16,7 @@ pub struct Query {
     pub order: u64 = 3
     pub reverse: bool = true
     pub text: str = ""
+    pub exact: bool = false
     pub agents: bool = false
     pub tree: bool = false
 }
@@ -31,20 +32,18 @@ pub fn agent_name(s: str) -> bool {
 priv fn cmp_rows(a: Row, b: Row, sa: str, sb: str, order: u64) -> std.Ordering {
     if order == 0 { return a.name.cmp(b.name) }
     if order == 1 { return sa.cmp(sb) }
-    if order == 2 {
-        if a.cpu < b.cpu { return .Less }
-        if a.cpu > b.cpu { return .Greater }
+    if order == 2 || order == 8 {
+        let left = if order == 2 { a.cpu } else { io_total(a) }
+        let right = if order == 2 { b.cpu } else { io_total(b) }
+        if left < right { return .Less }
+        if left > right { return .Greater }
         return .Equal
     }
     if order == 3 { return a.memory.cmp(b.memory) }
     if order == 4 { return a.pid.cmp(b.pid) }
     if order == 5 { return a.threads.cmp(b.threads) }
+    if order == 7 { return a.ppid.cmp(b.ppid) }
     a.project.cmp(b.project)
-}
-
-priv fn matches(row: Row, source: str, text: str) -> bool {
-    text == "" || std.text.ascii_lower_str(row.name).contains(text) || std.text.ascii_lower_str(source).contains(text)
-        || "${row.pid}".contains(text) || std.text.ascii_lower_str(row.project).contains(text)
 }
 
 priv fn build_tree(sources: Vec<Source>, items: Vec<Item>) -> Vec<Item> {
@@ -86,11 +85,13 @@ priv fn build_tree(sources: Vec<Source>, items: Vec<Item>) -> Vec<Item> {
 /// cannot hide a valid result. Sort siblings before assembling the tree.
 pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
     let items: Vec<Item> = []
-    let text = std.text.ascii_lower_str(q.text.trim())
+    let .Some(search) = parse_search(if q.exact { "" } else { q.text }) else { return [] }
     for i in 0..sources.len() {
         if (q.scope == 1 && i != 0) || (q.scope == 2 && i == 0) { continue }
         let source = sources[i]
         if !q.origin.is_empty() && source.name != q.origin { continue }
+        let source_match = search.phrase.is_empty() || contains_phrase(source.name, search.phrase)
+        let exact_name = if q.exact { group_name(q.text, i == 0) } else { "" }
         let included = Set.new<u64>()
         if q.agents {
             let kids = Map.new<u64, Vec<u64>>()
@@ -111,7 +112,9 @@ pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
         for j in 0..source.rows.len() {
             let row = source.rows[j]
             if q.agents && !included.contains(row.pid) { continue }
-            if matches(row, source.name, text) { items.push(Item { source: i, index: j }) }
+            let include = if q.exact { group_name(row.name,i == 0) == exact_name }
+                else { matches(row,search,i == 0,source_match) }
+            if include { items.push(Item { source: i, index: j }) }
         }
     }
     items.sort_by(|a: Item, b: Item| -> std.Ordering {
@@ -126,6 +129,6 @@ pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
             if order is .Less { .Greater } else { .Less }
         } else { order }
     })
-    if q.tree && text.is_empty() { return build_tree(sources, items) }
+    if q.tree && q.text.trim_view().is_empty() { return build_tree(sources, items) }
     items
 }

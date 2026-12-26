@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+test "icon lookup accepts local executable paths and rejects UNC, device and alternate streams" {
+    assert local_image_name(r"C:\Program Files\Doppler\Doppler.exe")
+    assert local_image_name(r"d:\café\tool.EXE")
+    for path in [
+        "", "app.exe", r"C:app.exe", r"\\server\share\tool.exe",
+        r"\\?\C:\tool.exe", r"C:\tool.lnk", r"C:\file:data.exe",
+        r"C:\folder\..\app.exe", "C:\\abc\0.exe", r"C:\a\🚀"
+    ] {
+        assert !local_image_name(path)
+    }
+}
+
+@target(os: "windows")
+test "image lookups verify birth times and bound the negative cache" {
+    provide { IconApi } {
+        let pid = std.os.current_pid()
+        let h = IconApi.open(0x1000, 0, pid)
+        assert h != 0
+        defer { let _ = IconApi.close(h) }
+        let (birth, exited, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+        assert IconApi.times(h, mut birth, mut exited, mut kernel, mut user) != 0
+        let icons = AppIcons {}
+        let row = model.Row { name: "self", pid: pid.to_u64(), stamp: birth }
+        let first = image_slot(mut icons, row)
+        assert !icons.images[first].path.is_empty()
+        assert image_slot(mut icons, row) == first
+        row.stamp += 1
+        let stale = image_slot(mut icons, row)
+        assert icons.images[stale].path.is_empty()
+        assert image_slot(mut icons, row) == stale
+        assert icons.images.len() == 2
+        for i in 0..IMAGE_SLOTS {
+            let other = model.Row { name: "unavailable", pid: std.u32.MAX.to_u64() + 1 + i, stamp: 1 }
+            assert app_icon(mut icons, other, 16) == 0
+        }
+        assert icons.images.len() == IMAGE_SLOTS
+        release_icons(mut icons)
+        release_icons(mut icons)
+        assert icons.images.is_empty() && icons.artwork.is_empty()
+    }
+}

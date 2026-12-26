@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn series_start(i: u64) -> u64 { if i == 5 { 6u64 } else { i } }
+
+priv fn peak_for(s: Screen, i: u64, span: u64) -> f64 {
+    if i < 4 { return 100.0 }
+    let from = series_start(i)
+    let top = 1.0
+    if s.history.len() > from+1 {
+        for j in from..from+2 {
+            let count = s.history[j].len()
+            for k in count-std.num.min(count,span)..count { top = std.num.max(top,s.history[j][k]) }
+        }
+    }
+    top*1.1
+}
+
+priv fn metric_detail(s: Screen, i: u64) -> str {
+    if i == 0 { return "${s.sources[0].rows.len()} Windows processes" }
+    if i == 1 { return "${mem(used(s.sources[0]))} of ${mem(s.sources[0].total)}" }
+    if i == 2 {
+        let gi = guest_index(s)
+        if gi == 0 { return status_wsl(s) }
+        return "${s.sources[gi].name}    ·    ${num1(s.sources[gi].cpu)}% CPU"
+    }
+    if i == 3 { return "Busiest GPU engine" }
+    if i == 4 { return "Physical disks" }
+    "All network adapters"
+}
+
+priv fn rate_breakdown(s: Screen, i: u64) -> (str,str) {
+    if i == 4 { return ("Read   ${rate(s.perf.disk_read)}","Write   ${rate(s.perf.disk_write)}") }
+    ("Down   ${rate(s.perf.received)}","Up   ${rate(s.perf.sent)}")
+}
+
+priv fn metric_valid(s: Screen, i: u64) -> bool {
+    if i == 2 { return guest_index(s) != 0 }
+    if i == 3 { return s.perf.gpu >= 0.0 }
+    if i == 4 { return s.perf.disk_ok }
+    if i == 5 { return s.perf.net_ok }
+    true
+}
+
+priv fn spark_history(c: Canvas, s: Screen, i: u64, x: i32, y: i32, w: i32, h: i32, weight: f32) needs { Win } {
+    if !metric_valid(s,i) { return }
+    let start = series_start(i)
+    if start >= s.history.len() { return }
+    let peak = peak_for(s,i,s.span)
+    graph(c,s.history[start],x,y,w,h,metric_ink(i),s.span,peak,true,weight)
+    if i >= 4 { graph(c,s.history[start+1],x,y,w,h,MINT,s.span,peak,false,weight) }
+}
+
+priv fn chart_card(c: Canvas, s: Screen, mut hits: Vec<Hit>, i: u64, x: i32, y: i32, w: i32, h: i32, active: bool) needs { Win } {
+    let col = metric_ink(i)
+    let hover = s.hovered == 53+i
+    let bg = if active { tint(PANEL,col,6) } else if hover { INPUT } else { PANEL }
+    let edge = if active { tint(BORDER,col,65) } else if hover { tint(BORDER,col,30) } else { EDGE }
+    card(c,x,y,w,h,11,bg,edge)
+    target(mut hits,53+i,x,y,w,h)
+    let valid = metric_valid(s,i)
+    let name = if i == 2 && w < 220 { "WSL 2 RAM" } else { metric_name(i) }
+    let value = metric_value(s,i)
+    if h < 90 || (w < 232 && h < 166) {
+        dot(c,x+13,y+13,7,col)
+        label(c,x+27,y+4,w-38,25,name,2,SOFT,0)
+        label(c,x+13,y+26,w-24,h-31,value,if h >= 62 { 12u64 } else { 8u64 },PAPER,0)
+        if w >= 235 && valid { spark_history(c,s,i,x+w-99,y+15,84,h-29,1.3) }
+        if w < 232 && h >= 110 && valid { spark_history(c,s,i,x+13,y+h-35,w-26,24,1.3) }
+        return
+    }
+    let large = h >= 166
+    let pad = if large { 20i32 } else { 15i32 }
+    dot(c,x+pad,y+pad+5,7,col)
+    label(c,x+pad+15,y+pad-4,w-2*pad-14,24,name,8,SOFT,0)
+    if large {
+        label(c,x+pad,y+pad+22,w-2*pad,32,value,10,PAPER,0)
+        if i >= 4 && valid && w > 330 {
+            let (a,b) = rate_breakdown(s,i)
+            label(c,x+pad,y+pad+54,w/2-pad,22,a,2,col,0)
+            label(c,x+w/2,y+pad+54,w/2-pad,22,b,2,MINT,2)
+        } else { label(c,x+pad,y+pad+53,w-2*pad,21,metric_detail(s,i),6,MUTED,0) }
+    } else {
+        let avail = w-2*pad
+        let label_width = measure(c,name,8)+22
+        let room = avail-label_width
+        label(c,x+pad+label_width,y+8,room,30,value,if room > 113 { 12u64 } else { 8u64 },PAPER,2)
+    }
+    let ty = y+if large { 111i32 } else { 47i32 }
+    let height = y+h-ty-15
+    if valid {
+        for k in 0i32..3 { hairline(c,x+pad,ty+height*k/2,w-pad*2,tint(bg,SOFT,10)) }
+        spark_history(c,s,i,x+pad,ty,w-pad*2,height,1.7)
+    } else if !large {
+        label(c,x+pad,ty,w-2*pad,height,if i == 2 { "Waiting for Linux samples" } else { "Counter unavailable" },11,MUTED,0)
+    }
+}
+
+priv fn sample_control(c: Canvas, s: Screen, mut hits: Vec<Hit>, right: i32, y: i32) needs { Win } {
+    label(c,right-255,y,94,34,"Samples",2,MUTED,2)
+    card(c,right-148,y,148,34,8,PANEL,BORDER)
+    for i in 0u64..3 {
+        let span = [15u64,30,60][i]
+        let active = s.span == span
+        let a = right-145+i.to_i32()*47
+        if active || s.hovered == i+70 { tile(c,a,y+3,47,28,6,if active { 0x363943u32 } else { HOVER }) }
+        label(c,a,y+3,47,28,"$span",8,if active { PAPER } else { SOFT },1)
+        target(mut hits,i+70,a,y,47,34)
+    }
+}
+
+priv fn describe_value(i: u64, value: f64) -> str {
+    if i >= 4 { return rate(value) }
+    "${num1(value)}%"
+}
+
+priv fn hover_plot(c: Canvas, s: Screen, i: u64, x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    let series = series_start(i)
+    if s.hovered != 300 || s.history.len() <= series || s.menu != 0 { return }
+    let samples = s.history[series]
+    let n = std.num.min(s.span,samples.len())
+    if n < 2 { return }
+    let pos = std.num.min(w,std.num.max(0i32,s.mx-x))
+    let point = (pos.to_u64()*(n-1)+w.to_u64()/2)/w.to_u64()
+    let px = x+(point*w.to_u64()/(n-1)).to_i32()
+    let peak = peak_for(s,i,s.span)
+    let j = samples.len()-n+point
+    let py = y+h-(h.to_f64()*samples[j]/peak).to_i32()
+    let col = metric_ink(i)
+    divider(c,px,y,h,SOFT)
+    dot(c,px-5,py-5,10,PANEL)
+    dot(c,px-3,py-3,6,col)
+    let value = describe_value(i,samples[j])
+    let reading = if i >= 4 && j < s.history[series+1].len() {
+        let second = rate(s.history[series+1][j])
+        if i == 4 { "R  $value    W  $second" } else { "↓  $value    ↑  $second" }
+    } else { value }
+    let times = s.elapsed[series]
+    let age = times[times.len()-1]-times[j]
+    let when = if age == 0 { "Latest" } else { "−${num1(age.to_f64()/1000.0)} s" }
+    let text = "$reading     ·     $when"
+    let width = std.num.min(w,measure(c,text,8)+24)
+    let left = std.num.max(x,if px+width+18 > x+w { px-width-12 } else { px+12 })
+    let t = if py < y+h/2 { y+h-47 } else { y+12 }
+    card(c,left,t,width,34,7,0x30333e,0x494e59)
+    label(c,left,t,width,34,text,8,PAPER,1)
+}
+
+priv fn chart_large(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    let i = s.overview
+    let col = metric_ink(i)
+    let valid = metric_valid(s,i)
+    card(c,x,y,w,h,12,PANEL,EDGE)
+    let tall = h >= 290
+    let ty = if tall { y+102 } else { y+68 }
+    dot(c,x+22,y+23,9,col)
+    label(c,x+40,y+11,w/2-50,32,metric_name(i),1,PAPER,0)
+    let value = metric_value(s,i)
+    if tall { label(c,x+21,y+41,w/2-20,44,value,13,PAPER,0) }
+    else { label(c,x+w/2,y+10,w/2-22,32,value,4,PAPER,2) }
+    if !valid {
+        label(c,x+24,ty,w-48,h-ty+y-12,if i == 2 { "No WSL 2 samples are available." } else { "Windows did not return this performance counter." },0,MUTED,1)
+        return
+    }
+    if i >= 4 && (!tall || w < 650) {
+        let (a,b) = rate_breakdown(s,i)
+        let line = if tall { y+73 } else { y+36 }
+        label(c,x+22,line,w/2-22,22,a,2,col,0)
+        label(c,x+w/2,line,w/2-22,22,b,2,MINT,2)
+    } else if tall {
+        if i >= 4 {
+            let (a,b) = rate_breakdown(s,i)
+            label(c,x+w-367,y+33,170,28,a,1,col,2)
+            label(c,x+w-197,y+33,174,28,b,1,MINT,2)
+        } else {
+            label(c,x+w/2,y+15,w/2-23,27,metric_detail(s,i),1,SOFT,2)
+            if s.history.len() > i {
+                let v = s.history[i]
+                let n = std.num.min(v.len(),s.span)
+                if n != 0 {
+                    let total = 0.0
+                    let high = 0.0
+                    for k in v.len()-n..v.len() { total += v[k]; high = std.num.max(high,v[k]) }
+                    label(c,x+w/2,y+46,w/2-23,25,"Average  ${num1(total/n.to_f64())}%      Peak  ${num1(high)}%",6,MUTED,2)
+                }
+            }
+        }
+    }
+    let left = x+23
+    let width = w-if i < 4 { 96i32 } else { 131i32 }
+    let height = h-(ty-y)-40
+    let peak = peak_for(s,i,s.span)
+    let steps = if height >= 122 { 4i32 } else { 2i32 }
+    for k in 0i32..=steps {
+        let a = ty+height*k/steps
+        hairline(c,left,a,width,0x31343c)
+        let v = peak*(steps-k).to_f64()/steps.to_f64()
+        let legend = if i < 4 { "${v.to_i32()}%" } else { rate(v) }
+        label(c,left+width+5,a-11,w-width-44,22,legend,11,MUTED,2)
+    }
+    for j in 1i32..10 { divider(c,left+width*j/10,ty,height,0x252731) }
+    spark_history(c,s,i,left,ty,width,height,2.1)
+    target(mut hits,300,left,ty-6,width,height+13)
+    hover_plot(c,s,i,left,ty,width,height)
+    let series = series_start(i)
+    let n = if s.history.len() > series { std.num.min(s.history[series].len(),s.span) } else { 0u64 }
+    let time = if n > 1 && s.elapsed.len() > series && s.elapsed[series].len() >= n {
+        let times = s.elapsed[series]
+        let ms = times[times.len()-1]-times[times.len()-n]
+        "${num1(ms.to_f64()/1000.0)} s    ·    $n samples"
+    } else { "Collecting samples…" }
+    label(c,left,y+h-30,width-60,22,time,11,MUTED,0)
+    label(c,left+width-60,y+h-30,60,22,if s.paused { "Paused" } else { "Latest" },11,MUTED,2)
+}
+
+priv fn performance(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-gap(c.w)
+    sample_control(c,s,mut hits,x+w,67)
+    let available = c.h-SUBHEAD-23
+    let cardh = std.num.max(65i32,std.num.min(190i32,available/5))
+    let big = available-2*cardh-24
+    chart_large(c,s,mut hits,x,SUBHEAD,w,big)
+    for i in 0u64..6 {
+        let index = (i%3).to_i32()
+        let l = x+index*(w+12)/3
+        let width = (index+1)*(w+12)/3+x-l-12
+        let top = SUBHEAD+big+12+(i/3).to_i32()*(cardh+12)
+        chart_card(c,s,mut hits,i,l,top,width,cardh,i == s.overview)
+    }
+}

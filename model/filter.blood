@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+@derive(Copy)
+priv enum Metric { Cpu, Memory, Io }
+
+priv enum Filter {
+    Pid { value: u64 },
+    Parent { value: u64 },
+    Windows { required: bool },
+    Project { name: str },
+    Limit { metric: Metric, above: bool, inclusive: bool, value: f64 },
+    Plain,
+    Invalid,
+}
+
+priv struct Search {
+    priv filters: Vec<Filter> = []
+    priv phrase: str = ""
+    priv digits: bool = false
+}
+
+/// Combined read and write throughput in bytes per second. Returns -1 if
+/// either side of the sample is missing or the total is non-finite.
+pub fn io_total(row: Row) -> f64 {
+    if row.io_read < 0.0 || row.io_write < 0.0 { return -1.0 }
+    let total = row.io_read + row.io_write
+    if total.is_finite() { total } else { -1.0 }
+}
+
+priv fn threshold(metric: Metric, tail: str) -> Filter {
+    let above = tail.byte(0) == '>'
+    let inclusive = tail.len() > 1 && tail.byte(1) == '='
+    let start = if inclusive { 2u64 } else { 1u64 }
+    let end = tail.skip_bytes(start, |b: u8| -> bool { std.text.is_ascii_digit(b) || b == '.' })
+    let n = std.num.parse_f64(tail[start..end]) ?? return .Invalid
+    let suffix = tail[end..tail.len()]
+    let scale = if metric is .Cpu {
+        if suffix != "" && suffix != "%" { return .Invalid }
+        1.0
+    } else {
+        match suffix {
+            "kb" | "kib" => 1024.0,
+            "" | "mb" | "mib" => 1048576.0,
+            "gb" | "gib" => 1073741824.0,
+            _ => return .Invalid,
+        }
+    }
+    let value = n * scale
+    if !value.is_finite() { return .Invalid }
+    .Limit { metric, above, inclusive, value }
+}
+
+priv fn parse_filter(word: str) -> Filter {
+    if word.starts_with("pid:") || word.starts_with("ppid:") {
+        let parent = word.starts_with("ppid:")
+        let start = if parent { 5u64 } else { 4u64 }
+        if word.skip_bytes(start, std.text.is_ascii_digit) != word.len() { return .Invalid }
+        let value = std.num.parse_u64(word[start..word.len()]) ?? return .Invalid
+        return if parent { .Parent { value } } else { .Pid { value } }
+    }
+    if word.starts_with("project:") {
+        if word.len() == 8 { return .Invalid }
+        return .Project { name: word[8..word.len()].clone() }
+    }
+    if word.starts_with("os:") {
+        if word != "os:windows" && word != "os:wsl" { return .Invalid }
+        return .Windows { required: word == "os:windows" }
+    }
+    if word.starts_with("cpu>") || word.starts_with("cpu<") { return threshold(.Cpu, word[3..word.len()]) }
+    if word.starts_with("mem>") || word.starts_with("mem<") { return threshold(.Memory, word[3..word.len()]) }
+    if word.starts_with("io>") || word.starts_with("io<") { return threshold(.Io, word[2..word.len()]) }
+    .Plain
+}
+
+priv fn append_phrase(mut phrase: str, span: str) {
+    let part = span.trim_view()
+    if part.is_empty() { return }
+    if !phrase.is_empty() { phrase.push(" ") }
+    phrase.push(part)
+}
+
+// Only remove complete filter words. Preserve repeated spaces within a
+// name, even when filters precede or follow it.
+priv fn parse_search(text: str) -> Option<Search> {
+    let search = Search {}
+    if text.is_empty() { return .Some(search) }
+    let from = 0u64
+    if text.contains(":") || text.contains(">") || text.contains("<") {
+        let folded = std.text.ascii_lower_str(text)
+        let at = 0u64
+        while at < text.len() {
+            let (start, end) = std.text.next_word(text, at)
+            at = end
+            let term = parse_filter(folded[start..end])
+            if term is .Plain { continue }
+            if term is .Invalid { return .None }
+            search.filters.push(move term)
+            append_phrase(mut search.phrase, text[from..start])
+            from = end
+        }
+    }
+    append_phrase(mut search.phrase, text[from..text.len()])
+    search.digits = !search.phrase.is_empty() && search.phrase.skip_bytes(0, std.text.is_ascii_digit) == search.phrase.len()
+    .Some(search)
+}
+
+/// Check the syntax of a typed search when explaining an empty result.
+/// Exact application drilldown treats the whole name as literal text.
+pub fn valid_search(text: str) -> bool {
+    parse_search(text) is .Some(_)
+}
+
+priv fn contains_phrase(text: str, phrase: str) -> bool {
+    (try std.text.find_fold_from(text, phrase, 0)) is .Ok(_)
+}
+
+priv fn accepts(term: Filter, row: Row, windows: bool) -> bool {
+    match term {
+        .Pid { value } => row.pid == value,
+        .Parent { value } => row.ppid == value,
+        .Windows { required } => windows == required,
+        .Project { name } => contains_phrase(row.project, name),
+        .Limit { metric, above, inclusive, value } => {
+            let sample = match metric {
+                .Cpu => if row.state == "Restricted" { -1.0 } else { row.cpu },
+                .Memory => if row.memory == 0 { -1.0 } else { row.memory.to_f64() },
+                .Io => io_total(row),
+            }
+            if sample < 0.0 || !sample.is_finite() { return false }
+            if sample == value { inclusive } else if above { sample > value } else { sample < value }
+        },
+        .Plain | .Invalid => false,
+    }
+}
+
+priv fn matches(row: Row, search: Search, windows: bool, source_match: bool) -> bool {
+    for term in search.filters { if !accepts(term, row, windows) { return false } }
+    source_match || contains_phrase(row.name, search.phrase) || contains_phrase(row.project, search.phrase)
+        || (search.digits && "${row.pid}".contains(search.phrase))
+}

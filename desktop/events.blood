@@ -1,16 +1,10 @@
 // SPDX-License-Identifier: MIT
 namespace desktop
 
-priv fn confirm(hwnd: u64, message: str) -> bool needs { Win } {
-    Win.alert(hwnd,wide(message).view_of(),wide("Doppler").view_of(),0x134) == 6
-}
-
-priv fn end_selected(mut s: Screen, hwnd: u64, jobs: std.sync.Sink<Job>) needs { Win, host.Win } {
+priv fn end_selected(mut s: Screen, jobs: std.sync.Sink<Job>) needs { Win, host.Win } {
     let .Some(it) = selected_row(s) else { return }
     if !s.sources[it.source].rows[it.index].can_end { notify(mut s,"This process is read only."); return }
     let key = pick(s,it)
-    let action = if key.linux { "Send SIGTERM to" } else { "Force quit" }
-    if !confirm(hwnd,"$action ${key.name} (PID ${key.pid}) on ${key.origin}?\n\nYou may lose unsaved work.") { return }
     if key.linux {
         let job = Job.EndTask { distro: key.origin, pid: key.pid, stamp: key.stamp }
         if jobs.try_send(move job) is .Err(_) { notify(mut s,"Worker busy. Try again.") }
@@ -22,12 +16,13 @@ priv fn end_selected(mut s: Screen, hwnd: u64, jobs: std.sync.Sink<Job>) needs {
     }
 }
 
-priv fn container_action(mut s: Screen, hwnd: u64, jobs: std.sync.Sink<Job>, logs: bool) needs { Win } {
+priv fn container_action(mut s: Screen, jobs: std.sync.Sink<Job>, logs: bool) needs { Win } {
     if s.controlling { return }
     for item in s.docker.items {
         if item.id != s.container_id { continue }
         let action = if logs { "logs" } else if item.state == "running" { "stop" } else { "start" }
-        if !logs && !confirm(hwnd,"Do you want to $action ${item.name}?\n\n${item.image}") { return }
+        if !logs && action != s.requested { notify(mut s,"Container state changed. Check it again."); return }
+        if logs { s.log_name = item.name.clone() }
         let job = Job.Control { id: item.id.clone(), action: action.clone() }
         if jobs.try_send(move job) is .Err(_) { notify(mut s,"Worker busy. Try again.") }
         else { s.controlling = true }
@@ -45,11 +40,15 @@ priv fn configure(mut s: Screen, hwnd: u64, id: u64) needs { Win, std.sys.Env, s
         s.prefs.wsl = !s.prefs.wsl
         s.waiting = s.prefs.wsl
         s.sources.truncate(1)
+        discard_inactive(mut s)
+        prune(mut s)
         s.last_linux = 0
-        if s.history.len() > 2 { s.history[2] = [] }
+        record_guest(mut s,Win.clock())
         refresh(mut s)
     }
     if id == 46 { s.prefs.alerts = !s.prefs.alerts; s.alerted = false }
+    if id == 47 { s.prefs.compact = !s.prefs.compact }
+    if id == 48 { s.prefs.summary = !s.prefs.summary }
     if !save_settings(s.prefs) { notify(mut s,"Unable to save settings to LocalAppData.") }
 }
 
@@ -61,77 +60,25 @@ priv fn reset_poll(mut s: Screen) {
 }
 
 priv fn filter(mut s: Screen, scope: u64, origin: str) {
+    if s.group_back { reset_text(mut s) }
+    s.group_focus = 0
+    s.group_offset = 0
     s.query.scope = scope
     s.query.origin = origin.clone()
     s.offset = 0
     refresh(mut s)
 }
 
-priv fn activate(mut s: Screen, hwnd: u64, id: u64, jobs: std.sync.Sink<Job>) needs { Win, host.Win, std.sys.Env, std.sys.Fs } {
-    s.search = id == 10
-    s.high = 0
-    if id == 17 { s.notice = ""; return }
-    if id >= 1 && id <= 5 { toggle_page(mut s,id-1); return }
-    if id == 11 {
-        if s.paused { reset_poll(mut s) } else { s.paused = true }
-        return
-    }
-    if id >= 40 && id <= 46 { configure(mut s,hwnd,id); return }
-    if id >= 100 && id < 1000 {
-        if s.page != 0 { toggle_page(mut s,0) }
-        if id == 100 { filter(mut s,1,"") }
-        else if id-100 < s.sources.len() {
-            let name = s.sources[id-100].name.clone()
-            filter(mut s,2,name)
-        } else { filter(mut s,2,"") }
-        return
-    }
-    if s.page == 3 {
-        if id == 50 { reset_poll(mut s) }
-        if id == 51 || id == 52 { container_action(mut s,hwnd,jobs,id == 52) }
-        if id >= 1000 && id-1000 < s.docker.items.len() { s.container_id = s.docker.items[id-1000].id.clone() }
-        return
-    }
-    if id == 30 { end_selected(mut s,hwnd,jobs); return }
-    if id >= 12 && id <= 14 { filter(mut s,id-12,""); return }
-    if id == 15 {
-        s.query.tree = !s.query.tree
-        if s.query.tree { s.query.text = "" }
-        s.offset = 0
-        refresh(mut s)
-    }
-    if id == 16 {
-        s.query.text = ""
-        s.offset = 0
-        refresh(mut s)
-    }
-    if id >= 20 && id <= 26 {
-        let order = id-20
-        s.query.reverse = if s.query.order == order { !s.query.reverse } else { order == 2 || order == 3 || order == 5 }
-        s.query.order = order
-        s.offset = 0
-        refresh(mut s)
-    }
-    if id >= 1000 && id-1000 < s.items.len() { s.picked = .Some(pick(s,s.items[id-1000])) }
-}
-
 priv fn scroll_limit(s: Screen, h: i32) -> u64 {
-    let n = if s.page == 3 { s.docker.items.len() } else { s.items.len() }
-    let count = if s.page == 3 { docker_count(h) } else { capacity(h) }
+    let n = if s.page == 3 { s.docker.items.len() } else if s.grouped { s.apps.len() } else { s.items.len() }
+    let count = if s.page == 3 { docker_count(h) } else { capacity(s,h) }
     if n > count { n-count } else { 0u64 }
-}
-
-priv fn drag(mut s: Screen, y: i32, h: i32) {
-    let top = if s.page == 3 { 136i32 } else { TOP }
-    let height = std.num.max(1i32,h-FOOT-top).to_u64()
-    let pos = std.num.min(height,std.num.max(0i32,y-top).to_u64())
-    s.offset = (scroll_limit(s,h)*pos+height/2)/height
 }
 
 priv fn navigate(mut s: Screen, key: u64, h: i32) {
     let n = s.items.len()
     if n == 0 { return }
-    let count = capacity(h)
+    let count = capacity(s,h)
     let at = std.num.min(s.offset,n-1)
     let found = for i in 0..n {
         if selected(s,s.items[i]) { at = i; break true }
@@ -142,49 +89,203 @@ priv fn navigate(mut s: Screen, key: u64, h: i32) {
     if key == 40 && found { at = std.num.min(n-1,at+1) }
     if key == 33 { at -= std.num.min(count,at) }
     if key == 34 { at = std.num.min(n-1,at+count) }
-    s.picked = .Some(pick(s,s.items[at]))
+    let it = s.items[at]
+    select_item(mut s,it)
     if at < s.offset { s.offset = at }
     if at >= s.offset+count { s.offset = at+1-count }
 }
 
-priv fn key_down(mut s: Screen, hwnd: u64, key: u64, h: i32, jobs: std.sync.Sink<Job>) -> bool needs { Win, host.Win } {
-    let list = s.page == 0 || s.page == 2
-    if Win.check_key(17) < 0 && key == 70 {
-        if !list { toggle_page(mut s,0) }
-        s.search = true
-    } else if key == 116 { reset_poll(mut s) }
-    else if key == 27 {
-        if s.search || s.query.text != "" {
-            s.search = false
-            s.query.text = ""
-            s.offset = 0
-            refresh(mut s)
-        } else { s.picked = .None; s.container_id = "" }
-    } else if key == 13 { s.search = false }
-    else if key == 32 && !s.search {
-        if s.paused { reset_poll(mut s) } else { s.paused = true }
-    } else if key == 46 && !s.search && list { end_selected(mut s,hwnd,jobs) }
-    else if list && (key == 33 || key == 34 || key == 35 || key == 36 || key == 38 || key == 40) {
-        navigate(mut s,key,h)
-    } else { return false }
-    true
+priv fn step_pin(mut s: Screen) needs { Win } {
+    let .Some(it) = selected_row(s) else { return }
+    if key_in(s,it,s.pinned) is .Some(k) {
+        discard_pick(mut s.pinned,k)
+        notify(mut s,"Removed from pinned processes")
+    } else if s.pinned.len() < 8 {
+        let key = pick(s,it)
+        s.pinned.push(move key)
+        notify(mut s,"Pinned to the sidebar while the process runs")
+    } else { notify(mut s,"Unpin a process before adding another one") }
 }
 
-priv fn type_code(mut s: Screen, code: u64) {
-    if !s.search { return }
-    let n = s.query.text.len()
-    if code == 8 {
-        if n == 0 { return }
-        let last = s.query.text.floor_char_boundary(n-1)
-        s.query.text = s.query.text[0..last].clone()
-    } else if code >= 32 && code <= 65535 && n < 180 {
-        if code >= 0xd800 && code < 0xdc00 { s.high = code.to_u16(); return }
-        let bytes: [u16;2] = [s.high,code.to_u16()]
-        let start = if s.high != 0 && code >= 0xdc00 && code < 0xe000 { 0u64 } else { 1u64 }
-        let ch = std.utf16.utf16_to_utf8_lossy(bytes[start..2])
-        s.query.text = "${s.query.text}$ch"
-    } else { return }
-    s.high = 0
-    s.offset = 0
+priv fn jump(mut s: Screen, it: model.Item, h: i32) {
+    let key = pick(s,it)
+    let visible = for row in s.items {
+        if matches_key(s,row,key) { break true }
+    } else { false }
+    if !is_list(s) || s.grouped || !visible { toggle_page(mut s,0) }
+    for i in 0..s.items.len() {
+        let row = s.items[i]
+        if matches_key(s,row,key) {
+            select_item(mut s,row)
+            let half = capacity(s,h)/2
+            s.offset = std.num.min(scroll_limit(s,h),i-std.num.min(i,half))
+            break
+        }
+    }
+}
+
+priv fn show_children(mut s: Screen, it: model.Item) {
+    let key = pick(s,it)
+    toggle_page(mut s,0)
+    s.query.text = "ppid:${key.pid}"
+    s.edit_at = s.query.text.len()
+    s.anchor = s.edit_at
+    filter(mut s,if key.linux { 2u64 } else { 1u64 },key.origin)
+}
+
+priv fn collapse(mut s: Screen, i: u64) {
+    if i >= s.items.len() { return }
+    let it = s.items[i]
+    if key_in(s,it,s.folds) is .Some(j) { discard_pick(mut s.folds,j) }
+    else if has_children(s,i) {
+        let key = pick(s,it)
+        s.folds.push(move key)
+    }
     refresh(mut s)
+}
+
+priv fn request_end(mut s: Screen) needs { Win } {
+    let .Some(it) = selected_row(s) else { return }
+    if s.sources[it.source].rows[it.index].can_end { s.menu = 4 }
+    else { notify(mut s,"This process is read only.") }
+}
+
+priv fn copy_detail(mut s: Screen, hwnd: u64, id: u64) needs { Win, ClipboardApi, IconApi } {
+    let .Some(it) = selected_row(s) else { return }
+    let row = s.sources[it.source].rows[it.index]
+    let text = if id == 35 { "${row.pid}" } else if id == 36 { row.name.clone() }
+        else if it.source != 0 { row.project.clone() } else { app_path(row) }
+    if text == "" { notify(mut s,"This value is unavailable."); return }
+    if !copy_text(hwnd,text) { notify(mut s,"The clipboard is busy."); return }
+    notify(mut s,if id == 35 { "Copied PID $text" } else if id == 36 { "Copied process name" } else { "Copied to clipboard" })
+}
+
+priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<Job>)
+    needs { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.Env, std.sys.Fs } {
+    let popup = s.menu
+    s.search = id == 10
+    s.high = 0
+    s.menu = 0
+    s.tip = false
+    if id == 39 { return }
+    if id == 7 { let _ = Win.show(hwnd,6); return }
+    if id == 8 { let _ = Win.show(hwnd,if frame_maximized(hwnd) { 9i32 } else { 3i32 }); return }
+    if id == 9 { let _ = Win.post(hwnd,16,0,0); return }
+    if id == 59 {
+        if popup == 4 { end_selected(mut s,jobs) }
+        if popup == 6 { container_action(mut s,jobs,false) }
+        return
+    }
+    if id >= 1 && id <= 5 { toggle_page(mut s,id-1); return }
+    if id == 6 { s.menu = 3; return }
+    if id == 10 { focus_query(mut s); return }
+    if id == 11 {
+        if s.paused { reset_poll(mut s) } else { s.paused = true }
+        return
+    }
+    if id == 27 { reset_poll(mut s); notify(mut s,"Refreshing…"); return }
+    if id == 17 { s.notice = ""; return }
+    if id == 18 { s.menu = 1; return }
+    if id == 19 { s.menu = 8; return }
+    if id >= 85 && id <= 91 && popup == 8 { apply_preset(mut s,id-85); return }
+    if id == 65 { s.menu = 7; return }
+    if id >= 40 && id <= 48 {
+        configure(mut s,hwnd,id)
+        if popup == 1 { s.menu = 1 }
+        s.offset = std.num.min(s.offset,scroll_limit(s,h))
+        return
+    }
+    if id >= 70 && id <= 72 { s.span = [15u64,30,60][id-70]; return }
+    if id >= 53 && id <= 58 {
+        if s.page != 1 { toggle_page(mut s,1) }
+        s.overview = id-53
+        return
+    }
+    if (id >= 80 && id <= 84) || id == 92 {
+        let rank = if id == 92 { 5u64 } else { id-80 }
+        s.rank_reverse = s.ranking == rank && !s.rank_reverse
+        s.ranking = rank
+        s.group_focus = 0
+        if s.grouped { s.offset = 0 }
+        s.group_offset = 0
+        refresh(mut s)
+        return
+    }
+    if id >= GROUP { use_group(mut s,id-GROUP); return }
+    if id == 29 {
+        if s.group_back {
+            s.from_panel = false
+            back_to_groups(mut s)
+            return
+        }
+        s.grouped = true
+        s.query.tree = false
+        s.picked = .None
+        s.offset = 0
+        refresh(mut s)
+        return
+    }
+    if id >= 12 && id <= 14 {
+        if !is_list(s) { toggle_page(mut s,0) }
+        let next = if s.query.scope == id-12 && s.query.origin == "" { 0u64 } else { id-12 }
+        filter(mut s,next,"")
+        return
+    }
+    if id >= 101 && id < 190 && id-100 < s.sources.len() {
+        if !is_list(s) { toggle_page(mut s,0) }
+        let name = s.sources[id-100].name.clone()
+        if s.query.origin == name { filter(mut s,0,"") } else { filter(mut s,2,name) }
+        return
+    }
+    if id >= 200 && id < 208 && id-200 < s.pinned.len() {
+        if find_key(s,s.pinned[id-200]) is .Some(it) { jump(mut s,it,h) }
+        return
+    }
+    if s.page == 3 {
+        if id == 50 { reset_poll(mut s) }
+        if id == 51 {
+            for item in s.docker.items {
+                if item.id == s.container_id {
+                    s.requested = if item.state == "running" { "stop" } else { "start" }
+                    s.menu = 6
+                    break
+                }
+            }
+        }
+        if id == 52 { container_action(mut s,jobs,true) }
+        if id >= 1000 && id-1000 < s.docker.items.len() { s.container_id = s.docker.items[id-1000].id.clone() }
+        return
+    }
+    if !is_list(s) { return }
+    if id == 30 { request_end(mut s); return }
+    if id == 32 { s.picked = .None; return }
+    if id == 33 { step_pin(mut s); return }
+    if id == 34 && selected_row(s) is .Some(it) && parent_item(s,it) is .Some(p) { jump(mut s,p,h); return }
+    if id == 76 && selected_row(s) is .Some(it) { show_children(mut s,it); return }
+    if id >= 35 && id <= 37 { copy_detail(mut s,hwnd,id); return }
+    if id == 38 { s.menu = 2; s.menu_x = s.mx; s.menu_y = s.my; return }
+    if id == 15 || id == 28 {
+        s.grouped = false
+        s.query.tree = id == 15
+        if s.query.tree { reset_text(mut s) }
+        s.offset = 0
+        refresh(mut s)
+    }
+    if id == 49 && s.group_back { back_to_groups(mut s); return }
+    if id == 16 || id == 49 {
+        reset_text(mut s)
+        if id == 49 { filter(mut s,0,"") } else { refresh(mut s) }
+    }
+    if (id >= 20 && id <= 26) || id == 74 || id == 75 {
+        let order = if id == 74 { 7u64 } else if id == 75 { 8u64 } else { id-20 }
+        s.query.reverse = if s.query.order == order { !s.query.reverse } else { order == 2 || order == 3 || order == 5 || order == 8 }
+        s.query.order = order
+        s.offset = 0
+        refresh(mut s)
+    }
+    if id >= FOLD { collapse(mut s,id-FOLD); return }
+    if id >= 1000 && id-1000 < s.items.len() {
+        let it = s.items[id-1000]
+        select_item(mut s,it)
+    }
 }

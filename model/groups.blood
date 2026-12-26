@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+/// A display-only summary. Its representative points at one process for
+/// fetching an icon. Group actions only filter the process view.
+pub struct Group {
+    pub representative: Item
+    pub name: str
+    pub count: u64 = 0
+    pub cpu: f64 = 0.0
+    pub memory: u64 = 0
+    pub restricted: u64 = 0
+    pub io: f64 = -1.0
+    pub io_count: u64 = 0
+}
+
+pub fn group_name(name: str, windows: bool) -> str {
+    if windows { std.text.ascii_lower_str(name) } else { name.clone() }
+}
+
+priv fn compare(a: Group, b: Group, order: u64) -> std.Ordering {
+    if order == 2 && a.cpu != b.cpu { return if a.cpu > b.cpu { .Less } else { .Greater } }
+    if order == 5 && a.io != b.io { return if a.io > b.io { .Less } else { .Greater } }
+    if order == 4 && a.count != b.count { return b.count.cmp(a.count) }
+    if order == 1 && a.representative.source != b.representative.source {
+        return a.representative.source.cmp(b.representative.source)
+    }
+    if order != 0 && a.memory != b.memory { return b.memory.cmp(a.memory) }
+    if a.name != b.name { return a.name.cmp(b.name) }
+    a.representative.source.cmp(b.representative.source)
+}
+
+/// Windows image names compare case-insensitively for ASCII. Linux names
+/// are case-sensitive. Working sets and RSS can include shared pages.
+pub fn groups(sources: Vec<Source>, items: Vec<Item>, order: u64, invert: bool) -> Vec<Group> {
+    let result: Vec<Group> = []
+    let slots: Vec<Map<str,u64>> = []
+    for _ in sources { slots.push(Map.new()) }
+    for it in items {
+        let row = sources[it.source].rows[it.index]
+        let name = group_name(row.name,it.source == 0)
+        let i = if slots[it.source].lookup(name) is .Some(k) { k } else {
+            let k = result.len()
+            slots[it.source].insert(name.clone(),k)
+            result.push(Group { name: row.name.clone(), representative: it })
+            k
+        }
+        let v = result[i]
+        if v.restricted == v.count && row.state != "Restricted" { result[i].representative = it }
+        result[i].count += 1
+        if row.state == "Restricted" { result[i].restricted += 1 }
+        result[i].cpu += row.cpu
+        let rate = io_total(row)
+        if rate >= 0.0 {
+            result[i].io = std.num.max(0.0,result[i].io)+rate
+            result[i].io_count += 1
+        }
+        result[i].memory += std.num.min(row.memory,std.u64.MAX-result[i].memory)
+    }
+    result.sort_by(|a: Group,b: Group| -> std.Ordering {
+        if invert { compare(b,a,order) } else { compare(a,b,order) }
+    })
+    result
+}
+
+test "Application totals isolate Windows, case-sensitive Linux executables and identical PIDs" {
+    let src: Vec<Source> = [
+        Source { name: "Windows", rows: [
+            Row { pid: 3, name: "Code.exe", state: "Restricted" },
+            Row { pid: 4, name: "code.exe", memory: 500, cpu: 4.0, io_read: 100.0, io_write: 0.0 },
+            Row { pid: 5, name: "CODE.EXE", memory: 300, cpu: 1.0, io_read: 0.0, io_write: 32.0 }
+        ] },
+        Source { name: "Ubuntu", rows: [
+            Row { pid: 3, name: "Code.exe", memory: 600, cpu: 8.0 },
+            Row { pid: 4, name: "code.exe", memory: 100, cpu: 1.0 }
+        ] }
+    ]
+    let items = visible(src,Query {})
+    let entries = groups(src,items,3,false)
+    assert entries.len() == 3 && entries[0].count == 3
+    assert entries[0].memory == 800 && entries[0].cpu == 5.0
+    assert entries[0].io_count == 2 && entries[0].io == 132.0 && entries[1].io < 0.0
+    assert groups(src,items,5,true)[2].io == 132.0
+    assert entries[0].restricted == 1 && entries[0].representative.index != 0
+    assert groups(src,items,2,false)[0].cpu == 8.0
+    assert groups(src,items,4,true)[2].count == 3
+}

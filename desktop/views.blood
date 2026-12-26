@@ -1,153 +1,162 @@
 // SPDX-License-Identifier: MIT
 namespace desktop
 
-priv fn high_water(s: Screen, first: u64) -> f64 {
-    let high = 1.0
-    if s.history.len() > first+1 {
-        for k in first..first+2 {
-            for y in s.history[k] { high = std.num.max(y,high) }
-        }
+priv const DOCKER_Y: i32 = 156
+priv const DOCKER_FOOT: i32 = 64
+priv const DOCKER_ROW: i32 = 48
+
+priv fn docker_count(h: i32) -> u64 { std.num.max(1i32,(h-DOCKER_Y-DOCKER_FOOT)/DOCKER_ROW).to_u64() }
+
+priv fn docker_message(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, w: i32) needs { Win } {
+    let width = std.num.min(520i32,w-36)
+    let y = SUBHEAD+(c.h-SUBHEAD-250)/2
+    let a = x+(w-width)/2
+    let center = a+width/2
+    let missing = s.docker.error != ""
+    let state = if s.docker_busy { "Connecting to Docker" } else if s.paused { "Monitoring is paused" }
+        else if missing { "Docker is unavailable" } else if s.docker_loaded { "No local containers" } else { "Checking the local engine" }
+    let note = if s.docker_busy { "Waiting for a response from the local engine." }
+        else if s.paused { "Resume monitoring to check your containers." }
+        else if missing { s.docker.error }
+        else { "Containers from your local Docker engine will appear here." }
+    let col = if missing { AMBER } else { ICE }
+    tile(c,center-30,y+14,60,60,16,tint(BG,col,10))
+    nav_icon(c,center-10,y+34,3,col)
+    if missing {
+        dot(c,center+12,y+54,22,BG)
+        dot(c,center+15,y+57,16,AMBER)
+        label(c,center+15,y+56,16,16,"!",2,BG,1)
     }
-    high*1.1
-}
-
-priv fn chart(c: Canvas, s: Screen, idx: u64, title: str, main: str, detail: str, valid: bool) needs { Win } {
-    let left = main_x(c.w)
-    let w = (c.w-left-38)/2
-    let h = (c.h-145)/3
-    let x = left+(idx%2).to_i32()*(w+14)
-    let y = 76+(idx/2).to_i32()*(h+12)
-    let colors = [RED,ICE,MINT,LILAC,AMBER,ICE]
-    let id = if idx == 5 { 6u64 } else { idx }
-    let twin = idx >= 4
-    let peak = if twin { high_water(s,id) } else { 100.0 }
-    tile(c,x,y,w,h,9,PANEL)
-    dot(c,x+17,y+18,7,colors[idx])
-    label(c,x+32,y+8,w-50,26,title,1,SOFT,0)
-    if !valid {
-        label(c,x+17,y+36,w-32,29,main,1,MUTED,0)
-        return
+    label(c,a,y+88,width,36,state,4,PAPER,1)
+    let area = rect(c,a+24,y+131,width-48,62)
+    let _ = Win.select(c.dc,c.fonts[0])
+    let _ = Win.ink(c.dc,rgb(SOFT))
+    let _ = Win.text(c.dc,wide(note).view_of(),-1,mut area,0x8811)
+    if !s.docker_busy {
+        button(c,mut hits,50,center-64,y+205,128,if s.paused { "Resume" } else if missing { "Try again" } else { "Refresh" },false,s.hovered)
     }
-    let large = w > 384 && h >= 140
-    let size = if large { 3u64 } else { 4u64 }
-    let half = (w-34)/2
-    label(c,x+16,y+34,half,34,main,size,if twin { colors[idx] } else { PAPER },0)
-    label(c,x+18+half,y+36,half,32,detail,if twin { 1u64 } else { 6u64 },if twin { MINT } else { SOFT },2)
-    let ah = h-85
-    let aw = w-36
-    for i in 0i32..3 { fill(c,x+18,y+70+ah*i/2,aw,1,EDGE) }
-    for i in 1i32..6 { fill(c,x+18+aw*i/6,y+70,1,ah,0x22262e) }
-    trace(c,s,id,x+18,y+70,aw,ah,colors[idx],60,peak)
-    if twin { trace(c,s,id+1,x+18,y+70,aw,ah,MINT,60,peak) }
 }
-
-priv fn performance(c: Canvas, s: Screen) needs { Win } {
-    let win = s.sources[0]
-    let p = s.perf
-    chart(c,s,0,"Windows CPU","${num1(win.cpu)}%","${win.rows.len()} processes",true)
-    chart(c,s,1,"Physical memory","${num1(share(win))}%","${mem(used(win))} / ${mem(win.total)}",true)
-    let gi = guest_index(s)
-    if gi != 0 {
-        let src = s.sources[gi]
-        chart(c,s,2,"WSL 2 memory   /   ${src.name}",mem(used(src)),"${num1(src.cpu)}% CPU",true)
-    } else { chart(c,s,2,"WSL 2 memory",status_wsl(s),"",false) }
-    let gpu = if p.gpu >= 0.0 { "${num1(p.gpu)}%" } else { "Counter unavailable" }
-    chart(c,s,3,"GPU",gpu,"Busiest engine",p.gpu >= 0.0)
-    let disk = if p.disk_ok { "R  ${rate(p.disk_read)}" } else { "Counter unavailable" }
-    chart(c,s,4,"Disk   /   Read and write",disk,"W  ${rate(p.disk_write)}",p.disk_ok)
-    let net = if p.net_ok { "↓  ${rate(p.received)}" } else { "Counter unavailable" }
-    chart(c,s,5,"Network   /   All adapters",net,"↑  ${rate(p.sent)}",p.net_ok)
-    let x = main_x(c.w)
-    label(c,x,c.h-43,c.w-x-24,38,"Up to 60 samples    ·    WSL memory is included in Windows physical memory.",6,MUTED,0)
-}
-
-priv fn docker_count(h: i32) -> u64 { std.num.max(1i32,(h-136-FOOT)/46).to_u64() }
 
 priv fn containers_page(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let x = main_x(c.w)
-    let w = c.w-x-24
+    let w = c.w-x-gap(c.w)
     let n = s.docker.items.len()
     let state = if s.controlling { "Waiting for Docker…" } else if s.docker_busy { "Updating…" }
         else if s.paused { "Paused" } else { "Local Docker engine" }
-    if n > 0 && s.docker.error != "" { label(c,x,68,w-144,32,s.docker.error,0,AMBER,0) }
-    else { label(c,x,68,w-144,32,state,0,SOFT,0) }
-    button(c,mut hits,50,x+w-100,68,100,"Refresh",false,s.hovered)
     if n == 0 {
-        let reason = if s.docker.error != "" { s.docker.error } else if s.docker_loaded { "No local containers" }
-            else if s.paused { "Resume monitoring to query Docker." } else { "Checking for Docker Desktop…" }
-        label(c,x,161,w,90,reason,0,SOFT,1)
+        hairline(c,x,SUBHEAD,w,EDGE)
+        docker_message(c,s,mut hits,x,w)
         return
     }
+    badge(c,x+measure(c,"Containers",3)+14,73,"$n",SOFT)
+    label(c,x+218,67,w-331,34,state,6,MUTED,2)
+    button(c,mut hits,50,x+w-96,68,96,"Refresh",false,s.hovered)
     let positions = [0i32,24,55,69,79,100]
     let headings = ["Name","Image","Status","CPU","Memory"]
+    tile(c,x,SUBHEAD,w,34,7,PANEL)
     for i in 0u64..5 {
         let a = x+w*positions[i]/100
-        label(c,a+5,104,w*(positions[i+1]-positions[i])/100-10,32,headings[i],2,SOFT,0)
+        label(c,a+14,SUBHEAD,w*(positions[i+1]-positions[i])/100-23,34,headings[i],2,SOFT,0)
     }
-    fill(c,x,135,w,1,EDGE)
     let selected_id = false
     let running = false
+    let name = ""
     for item in s.docker.items {
-        if item.id == s.container_id { selected_id = true; running = item.state == "running" }
+        if item.id == s.container_id {
+            selected_id = true
+            running = item.state == "running"
+            name = item.name.clone()
+        }
     }
     let count = docker_count(c.h)
     let start = std.num.min(s.offset,scroll_limit(s,c.h))
     for k in start..std.num.min(n,start+count) {
-        let y = 136+(k-start).to_i32()*46
+        let y = DOCKER_Y+(k-start).to_i32()*DOCKER_ROW
         let r = s.docker.items[k]
         let active = r.id == s.container_id
-        if active || s.hovered == k+1000 { tile(c,x,y,w,45,5,if active { 0x332427u32 } else { PANEL }) }
+        if active || s.hovered == k+1000 { tile(c,x,y,w,DOCKER_ROW-1,7,if active { 0x332427u32 } else { PANEL }) }
         let fields = [r.name.clone(),r.image.clone(),r.state.clone(),r.cpu.clone(),r.memory.clone()]
+        nav_icon(c,x+13,y+14,3,if active { RED } else { ICE })
         for j in 0u64..5 {
             let a = x+w*positions[j]/100
             let col = if j == 2 && r.state == "running" { MINT } else if j == 0 { PAPER } else { SOFT }
-            label(c,a+5,y,w*(positions[j+1]-positions[j])/100-10,46,if fields[j] == "" { "—" } else { fields[j] },0,col,0)
+            let pad = if j == 0 { 44i32 } else { 14i32 }
+            label(c,a+pad,y,w*(positions[j+1]-positions[j])/100-pad-9,DOCKER_ROW,if fields[j] == "" { "—" } else { fields[j] },if j == 0 { 1u64 } else { 6u64 },col,0)
         }
-        target(mut hits,k+1000,x,y,w,46)
-        fill(c,x,y+45,w,1,EDGE)
+        target(mut hits,k+1000,x,y,w,DOCKER_ROW)
+        hairline(c,x+10,y+DOCKER_ROW-1,w-20,EDGE)
     }
-    scrollbar(c,s,mut hits,136,n,count)
-    let y = c.h-FOOT
-    fill(c,x,y,w,1,EDGE)
+    scrollbar(c,s,mut hits,c.w-9,DOCKER_Y,n,count)
+    let y = c.h-DOCKER_FOOT
+    hairline(c,x,y,w,EDGE)
     if selected_id && !s.controlling {
-        button(c,mut hits,52,x+w-216,y+13,105,"View logs",false,s.hovered)
-        button(c,mut hits,51,x+w-101,y+13,101,if running { "Stop" } else { "Start" },running,s.hovered)
-        label(c,x,y,w-228,FOOT,"Container   ${s.container_id}",6,MUTED,0)
-    } else { label(c,x,y,w,FOOT,"Select a container for actions and recent logs.",6,MUTED,0) }
+        button(c,mut hits,52,x+w-216,y+16,105,"View logs",false,s.hovered)
+        button(c,mut hits,51,x+w-101,y+16,101,if running { "Stop" } else { "Start" },running,s.hovered)
+        label(c,x,y,w-228,DOCKER_FOOT,name,1,PAPER,0)
+    } else if s.docker.error != "" { label(c,x,y,w,DOCKER_FOOT,s.docker.error,6,AMBER,0) }
+    else { label(c,x,y,w,DOCKER_FOOT,"Select a container for actions and recent logs.",6,MUTED,0) }
+}
+
+priv fn setting(c: Canvas, s: Screen, mut hits: Vec<Hit>, index: u64, x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    let prefs = s.prefs
+    let heads = ["Refresh interval","Monitor WSL 2","High memory alert","Show resource charts","Compact rows","Always on top","Minimize to tray"]
+    let details = ["WSL samples at most once every two seconds.","Read processes in running distributions.",
+        "Warn at 90% physical memory usage.","Show charts alongside the process list.",
+        "Reduce row height from 39 to 30 pixels.","Keep Doppler above other windows.",
+        "Click the tray icon to restore Doppler."]
+    let ids = [0u64,45,46,48,47,43,44]
+    let values = [false,prefs.wsl,prefs.alerts,prefs.summary,prefs.compact,prefs.top,prefs.tray]
+    let id = ids[index]
+    let hover = s.hovered != 0 && s.hovered == id
+    if hover { tile(c,x+5,y+4,w-10,h-8,8,INPUT) }
+    let pad = if index == 0 { 198i32 } else { 97i32 }
+    let show = h >= 62 && w-pad > measure(c,details[index],6)
+    label(c,x+19,if show { y+h/2-24 } else { y },w-pad,if show { 24i32 } else { h },heads[index],1,PAPER,0)
+    if show { label(c,x+19,y+h/2+1,w-pad,22,details[index],6,MUTED,0) }
+    if index == 0 {
+        let a = x+w-172
+        let b = y+(h-32)/2
+        card(c,a,b,152,32,7,BG,EDGE)
+        for k in 0u64..3 {
+            let seconds = [1u64,2,5][k]
+            let active = prefs.interval == seconds*1000
+            let left = a+3+k.to_i32()*49
+            if active || s.hovered == 40+k { tile(c,left,b+3,48,26,5,if active { 0x3c404cu32 } else { HOVER }) }
+            label(c,left,b,48,32,"$seconds s",8,if active { PAPER } else { MUTED },1)
+            target(mut hits,40+k,left,b,49,32)
+        }
+    } else {
+        let active = values[index]
+        let a = x+w-64
+        let b = y+(h-24)/2
+        tile(c,a,b,44,24,12,if active { RED } else if hover { 0x5e6470u32 } else { 0x434752u32 })
+        dot(c,if active { a+23 } else { a+3 },b+3,18,if active { 0x281918u32 } else { PAPER })
+        target(mut hits,id,x,y,w,h)
+    }
 }
 
 priv fn prefs_page(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
-    let x = main_x(c.w)
-    let w = c.w-x-24
-    let step = std.num.min(82i32,(c.h-132)/5)
-    let p = s.prefs
-    let heads = ["Refresh interval","Always on top","Minimize to tray","Monitor WSL 2","High memory alert"]
-    let details = ["Windows updates at this interval. WSL polls at most every two seconds.",
-        "Keep Doppler above other windows.",
-        "Click the notification area icon to restore the window.",
-        "Sample Linux processes in running distributions with doppler-probe.",
-        "Show a warning when Windows physical memory use reaches 90%."]
-    let values = [p.top,p.tray,p.wsl,p.alerts]
-    for i in 0u64..5 {
-        let y = 76+step*i.to_i32()
-        let dy = (step-48)/2
-        let width = if i == 0 { w-211 } else { w-88 }
-        label(c,x,y+dy,width,24,heads[i],1,PAPER,0)
-        label(c,x,y+dy+25,width,21,details[i],6,SOFT,0)
-        if i == 0 {
-            let seconds = [1u64,2,5]
-            for k in 0u64..3 {
-                button(c,mut hits,40+k,x+w-187+k.to_i32()*64,y+dy+8,59,"${seconds[k]} s",p.interval == seconds[k]*1000,s.hovered)
-            }
-        } else {
-            let active = values[i-1]
-            let a = x+w-48
-            let b = y+(step-26)/2
-            tile(c,a,b,48,26,13,if active { RED } else if s.hovered == 42+i { MUTED } else { 0x414653u32 })
-            dot(c,if active { a+26 } else { a+4 },b+4,18,if active { BG } else { PAPER })
-            target(mut hits,42+i,x,y,w,step)
-        }
-        fill(c,x,y+step-1,w,1,EDGE)
+    let left = main_x(c.w)
+    let w = std.num.min(1100i32,c.w-left-gap(c.w))
+    let spacious = w >= 760
+    let step = if spacious { std.num.min(91i32,(c.h-195)/4) } else { std.num.min(73i32,(c.h-173)/7) }
+    let width = if spacious { (w-18)/2 } else { w }
+    let top = if spacious { SUBHEAD+33 } else { SUBHEAD }
+    if spacious {
+        label(c,left,SUBHEAD,width,21,"Monitoring",8,SOFT,0)
+        label(c,left+width+18,SUBHEAD,width,21,"Window and layout",8,SOFT,0)
+        card(c,left,top,width,3*step,11,PANEL,EDGE)
+        card(c,left+width+18,top,width,4*step,11,PANEL,EDGE)
+        button(c,mut hits,6,left,top+3*step+14,174,"Keyboard shortcuts",false,s.hovered)
+    } else { card(c,left,top,width,7*step,11,PANEL,EDGE) }
+    for i in 0u64..7 {
+        let second = spacious && i >= 3
+        let x = if second { left+width+18 } else { left }
+        let j = if second { i-3 } else { i }
+        let y = top+step*j.to_i32()
+        if j > 0 { hairline(c,x+17,y,width-34,EDGE) }
+        setting(c,s,mut hits,i,x,y,width,step)
     }
-    label(c,x,c.h-50,w,37,"Doppler  0.1.0    ·    Windows x64    ·    Built with Blood    ·    MIT",6,MUTED,0)
+    let bottom = top+step*(if spacious { 4i32 } else { 7i32 })+8
+    label(c,left,bottom,w,34,"Doppler  0.2.0    ·    Windows x64    ·    Built with Blood    ·    MIT",11,MUTED,0)
 }

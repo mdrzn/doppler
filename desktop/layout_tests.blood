@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn center_works(hits: Vec<Hit>, id: u64) -> bool {
+    for h in hits {
+        if h.id == id && locate(hits,h.x+h.w/2,h.y+h.h/2) == id { return true }
+    }
+    false
+}
+
+@target(os: "windows")
+test "A hidden window renders process, inspector, menu and chart controls at different widths" {
+    provide { Win, FrameApi, IconApi } {
+        let token = 0u64
+        assert Win.gd_start(mut token,GdiInput {},0) == 0
+        defer Win.gd_stop(token)
+        let hwnd = open_window()
+        assert hwnd != 0
+        let icons = AppIcons {}
+        defer release_icons(mut icons)
+        let surface = Surface {}
+        defer dispose_surface(mut surface)
+        defer { let _ = Win.close(hwnd) }
+        let s = test_screen()
+        s.sources[1].rows[0].can_end = true
+        s.sources[1].rows[0].memory = 48000000
+        s.sources[1].rows[0].project = "test"
+        for k in 0u64..25 {
+            s.sources[1].rows[0].cpu = k.to_f64()
+            capture_trends(mut s,1)
+            record(mut s)
+        }
+        let dpi = Win.dpi(hwnd).to_i32()
+        for width in [580i32,770,1090,1280,1810,2870] {
+            let height = if width < 600 { 490i32 } else { 776i32 }
+            assert Win.top(hwnd,0,0,0,width*dpi/96+25,height*dpi/96+14,22) != 0
+            toggle_page(mut s,0)
+            let hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert Win.visible(hwnd) == 0 && surface.dc != 0
+            assert center_works(hits,9) && center_works(hits,18) && center_works(hits,1000)
+            assert center_works(hits,22) && center_works(hits,23)
+            assert center_works(hits,19)
+            s.hovered = 1001
+            assert repaint_hover(hwnd,s,surface,mut icons,1000)
+            assert !repaint_hover(hwnd,s,surface,mut icons,1004)
+            s.menu = 8
+            assert !repaint_hover(hwnd,s,surface,mut icons,1000)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,85) && center_works(hits,91)
+            s.menu = 0
+            s.hovered = 0
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            if width >= 1810 { assert center_works(hits,58) }
+            if width >= 2870 { assert center_works(hits,GROUP) }
+            let it = model.Item { source: 1, index: 0 }
+            select_item(mut s,it)
+            assert s.cpu_line.len() == 24
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,35) && center_works(hits,32) && center_works(hits,30)
+            if width >= 770 { assert center_works(hits,301) && center_works(hits,302) }
+            s.menu = 4
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,59) && !center_works(hits,30)
+            assert keyboard_targets(hits,4).len() == 1
+            toggle_page(mut s,1)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,300) && center_works(hits,53) && center_works(hits,58)
+            toggle_page(mut s,4)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,40) && center_works(hits,44) && center_works(hits,47)
+        }
+    }
+}

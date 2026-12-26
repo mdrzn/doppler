@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn floating(c: Canvas, mut hits: Vec<Hit>, x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    for k in 0i32..6 { shade(c,x-k,y+4-k,w+2*k,h+2*k,0x13000000) }
+    card(c,x,y,w,h,12,INPUT,0x40434e)
+    target(mut hits,39,x,y,w,h)
+}
+
+priv fn option_line(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32, id: u64,
+    icon: u16, text: str, hint: str, enabled: bool) needs { Win } {
+    let hot = s.hovered == id && enabled
+    let danger = id == 30
+    if hot { tile(c,x,y,w,34,6,if danger { 0x482729u32 } else { BORDER }) }
+    let col = if !enabled { FAINT } else if danger { RED } else { PAPER }
+    glyph(c,x+6,y,26,34,icon,if danger || hot || !enabled { col } else { SOFT })
+    label(c,x+39,y,w-52,34,text,6,col,0)
+    label(c,x+w-78,y,66,34,hint,11,MUTED,2)
+    if enabled { target(mut hits,id,x,y,w,34) }
+}
+
+priv fn row_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let .Some(it) = selected_row(s) else { return }
+    let r = s.sources[it.source].rows[it.index]
+    let w = 248i32
+    let h = 315i32
+    let x = std.num.max(8i32,std.num.min(c.w-w-8,s.menu_x))
+    let y = std.num.max(52i32,std.num.min(c.h-h-8,s.menu_y))
+    floating(c,mut hits,x,y,w,h)
+    let pinned = key_in(s,it,s.pinned) is .Some(_)
+    label(c,x+18,y+4,w-103,34,r.name,8,PAPER,0)
+    label(c,x+w-88,y+4,70,34,"${r.pid}",16,MUTED,2)
+    hairline(c,x+8,y+40,w-16,BORDER)
+    let a = x+6
+    let b = w-12
+    option_line(c,s,mut hits,a,y+46,b,33,0xe718,if pinned { "Unpin process" } else { "Pin process" },"Ctrl+D",true)
+    option_line(c,s,mut hits,a,y+80,b,34,0xe8a7,"Go to parent","",parent_item(s,it) is .Some(_))
+    option_line(c,s,mut hits,a,y+114,b,35,0xe8c8,"Copy PID","Ctrl+C",true)
+    option_line(c,s,mut hits,a,y+148,b,36,0xe8c8,"Copy name","",true)
+    option_line(c,s,mut hits,a,y+182,b,37,0xe8c8,if it.source == 0 { "Copy executable path" } else { "Copy project" },"",if it.source == 0 { r.stamp != 0 } else { !r.project.is_empty() })
+    option_line(c,s,mut hits,a,y+216,b,76,0xe8a7,"Show children","",child_count(s,it) > 0)
+    hairline(c,x+8,y+258,w-16,BORDER)
+    option_line(c,s,mut hits,a,y+267,b,30,0xe71a,if it.source == 0 { "End task…" } else { "Send SIGTERM…" },"Del",r.can_end)
+}
+
+priv fn display_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = c.w-gap(c.w)-242
+    let y = 110i32
+    floating(c,mut hits,x,y,242,196)
+    label(c,x+18,y+7,200,30,"View options",8,PAPER,0)
+    hairline(c,x+9,y+40,224,BORDER)
+    let names = ["Compact rows","Show charts","Always on top"]
+    let ids = [47u64,48,43]
+    let state = [s.prefs.compact,s.prefs.summary,s.prefs.top]
+    for i in 0u64..3 {
+        let b = y+46+34*i.to_i32()
+        let id = ids[i]
+        if id == s.hovered { tile(c,x+6,b,230,34,6,BORDER) }
+        label(c,x+18,b,164,34,names[i],6,PAPER,0)
+        if state[i] { glyph(c,x+196,b,32,34,0xe73e,RED) }
+        target(mut hits,id,x+6,b,230,34)
+    }
+    hairline(c,x+9,y+151,224,BORDER)
+    option_line(c,s,mut hits,x+6,y+155,230,5,0xe713,"All settings","Ctrl+5",true)
+}
+
+priv fn shortcuts(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let w = std.num.min(680i32,c.w-80)
+    let h = std.num.min(416i32,c.h-90)
+    let x = (c.w-w)/2
+    let y = (c.h-h+40)/2
+    floating(c,mut hits,x,y,w,h)
+    label(c,x+25,y+9,w-88,50,"Keyboard shortcuts",4,PAPER,0)
+    tool(c,s,mut hits,39,x+w-48,y+16,31,0xe711,false)
+    let name = ["Find a process","Select all search text","Clear or dismiss","Previous / next","First / last","Page up / down","Expand / collapse","Copy selected PID",
+        "Pin or unpin","Process menu","Pause or resume","Refresh now","Switch pages","Show shortcuts","Move focus","Close Doppler"]
+    let keys = ["Ctrl F","Ctrl A","Esc","↑   ↓","Home   End","PgUp  PgDn","→   ←","Ctrl C",
+        "Ctrl D","Shift F10","Space","F5","Ctrl 1 – 5","F1","Tab","Alt F4"]
+    let width = (w-72)/2
+    let step = (h-78)/8
+    for i in 0u64..16 {
+        let left = x+24+(i/8).to_i32()*(width+24)
+        let top = y+61+(i%8).to_i32()*step
+        let box = measure(c,keys[i],2)+18
+        hairline(c,left,top,width,BORDER)
+        label(c,left,top,width-box-4,step,name[i],6,SOFT,0)
+        card(c,left+width-box,top+(step-24)/2,box,24,5,HOVER,0x40444f)
+        label(c,left+width-box,top,box,step,keys[i],2,PAPER,1)
+    }
+}
+
+priv fn confirmation(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let w = 454i32
+    let h = 237i32
+    let x = (c.w-w)/2
+    let y = (c.h-h)/2
+    let title = ""
+    let context = ""
+    let body = ""
+    let action = ""
+    if s.menu == 4 && s.picked is .Some(key) {
+        title = if key.linux { "Send SIGTERM to ${key.name}?" } else { "End ${key.name}?" }
+        context = "${key.origin}   ·   PID ${key.pid}"
+        body = if key.linux { "Linux will ask the process to exit. Unsaved work may be lost." }
+            else { "Windows will force this process to close. Unsaved work may be lost." }
+        action = if key.linux { "Send SIGTERM" } else { "End task" }
+    }
+    if s.menu == 6 {
+        for row in s.docker.items {
+            if row.id == s.container_id {
+                action = if s.requested == "start" { "Start" } else { "Stop" }
+                title = "$action ${row.name}?"
+                context = row.image.clone()
+                body = "Docker will ${s.requested} this container on the local engine."
+            }
+        }
+    }
+    if title == "" { return }
+    floating(c,mut hits,x,y,w,h)
+    dot(c,x+24,y+24,40,0x492c30)
+    symbol(c,15,x+24,y+24,40,40,0xe7ba,RED)
+    label(c,x+78,y+18,w-106,29,title,4,PAPER,0)
+    label(c,x+78,y+47,w-106,22,context,6,SOFT,0)
+    text_block(c,x+25,y+91,w-50,63,body,0,SOFT)
+    hairline(c,x+24,y+159,w-48,BORDER)
+    button(c,mut hits,39,x+w-249,y+181,91,"Cancel",false,s.hovered)
+    button(c,mut hits,59,x+w-146,y+181,122,action,true,s.hovered)
+}
+
+priv fn logs_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let w = std.num.min(890i32,c.w-104)
+    let h = std.num.min(570i32,c.h-92)
+    let x = (c.w-w)/2
+    let y = (c.h-h+46)/2
+    let room = std.num.max(1i32,(h-94)/20).to_u64()
+    floating(c,mut hits,x,y,w,h)
+    label(c,x+21,y+5,w-83,43,"Logs   /   ${s.log_name}",12,PAPER,0)
+    tool(c,s,mut hits,39,x+w-44,y+10,29,0xe711,false)
+    tile(c,x+13,y+54,w-26,h-70,6,BG)
+    let off = std.num.min(s.log_at,s.logs.len()-std.num.min(room,s.logs.len()))
+    for i in off..std.num.min(off+room,s.logs.len()) {
+        label(c,x+25,y+65+(i-off).to_i32()*20,w-52,20,s.logs[i],16,SOFT,0)
+    }
+}
+
+priv fn error_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = c.w/2-250
+    let y = c.h/2-102
+    floating(c,mut hits,x,y,500,224)
+    for src in s.sources {
+        if src.error == "" { continue }
+        label(c,x+24,y+17,430,31,src.name,4,PAPER,0)
+        text_block(c,x+24,y+65,452,94,src.error,0,SOFT)
+        break
+    }
+    tool(c,s,mut hits,39,x+449,y+17,32,0xe711,false)
+    button(c,mut hits,27,x+368,y+169,112,"Retry",false,s.hovered)
+}
+
+priv fn help_text(c: Canvas, s: Screen) -> str needs { Win } {
+    let id = s.hovered
+    if id >= 1 && id <= 5 && side(c.w) < 90 { return NAMES[id-1].clone() }
+    if id >= 101 && id < 190 && id-100 < s.sources.len() { return s.sources[id-100].name.clone() }
+    if id >= GROUP && id-GROUP < s.apps.len() {
+        let g = s.apps[id-GROUP]
+        let origin = s.sources[g.representative.source].name
+        let note = if g.restricted == 0 { "" } else { "     ·     ${g.restricted} restricted" }
+        let io = if g.io_count < g.count { "     ·     I/O on ${g.io_count} of ${g.count}" } else { "" }
+        return "${g.name}    ·    $origin$note$io"
+    }
+    if id >= FOLD { return "Expand or collapse" }
+    if id >= 1000 && is_list(s) && id-1000 < s.items.len() {
+        let it = s.items[id-1000]
+        let row = s.sources[it.source].rows[it.index]
+        let width = workspace_width(s,c.full)
+        let b = columns(main_x(width),table_width(s,width),s.page == 2)
+        if s.mx >= b.io && s.mx < b.extra && row.io_read >= 0.0 && row.io_write >= 0.0 {
+            return "Read  ${rate(row.io_read)}     ·     Write  ${rate(row.io_write)}"
+        }
+        if b.pid-b.src < 72 { return "${row.name}    ·    ${s.sources[it.source].name}    ·    PID ${row.pid}" }
+        if measure(c,row.name,0)+75+it.depth.to_i32()*15 > b.parent-b.x { return row.name.clone() }
+        return ""
+    }
+    match id {
+        6 => "Keyboard shortcuts   F1", 7 => "Minimize",
+        9 => "Close", 10 => "Search   Ctrl+F", 11 => if s.paused { "Resume   Space" } else { "Pause   Space" },
+        13 => "Windows processes", 14 => "All WSL distributions", 15 => "Process tree", 16 => "Clear search",
+        18 => "View options", 27 => "Refresh   F5", 28 => "Flat list", 29 => "Group by application", 32 => "Close details   Esc",
+        33 => "Pin or unpin   Ctrl+D", 34 => "Go to parent process", 35 => "Copy PID   Ctrl+C",
+        36 => "Copy process name", 37 => if s.picked is .Some(k) && k.linux { "Copy project" } else { "Copy executable path" }, 38 => "Process actions",
+        53 => "Windows CPU usage", 54 => "Windows physical memory",
+        55 => if guest_index(s) == 0 { "WSL 2 memory" } else { "${s.sources[guest_index(s)].name}   ·   Guest memory" },
+        56 => "Busiest GPU engine", 57 => "Disk reads and writes", 58 => "Network traffic",
+        22 => "CPU history uses each process’s own scale", 23 => "Bars compare memory to the largest visible process",
+        75 => "Read and write throughput, including non-disk I/O",
+        92 => "≥ indicates a partial total for processes with I/O counters",
+        76 => "Filter by parent PID in this environment",
+        19 => "Search filters   Ctrl+L",
+        65 => "Show the full message", 74 => "Sort by parent PID", _ => "",
+    }
+}
+
+priv fn overlays(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    if s.menu != 0 {
+        target(mut hits,39,0,BAR,c.full,c.h-BAR)
+        if s.menu >= 3 && s.menu != 8 { shade(c,0,BAR,c.w,c.h-BAR,0x9a040508) }
+        if s.menu == 1 { display_menu(c,s,mut hits) }
+        if s.menu == 2 { row_menu(c,s,mut hits) }
+        if s.menu == 3 { shortcuts(c,s,mut hits) }
+        if s.menu == 4 || s.menu == 6 { confirmation(c,s,mut hits) }
+        if s.menu == 5 { logs_panel(c,s,mut hits) }
+        if s.menu == 7 { error_panel(c,s,mut hits) }
+        if s.menu == 8 { filter_menu(c,s,mut hits) }
+        return
+    }
+    if s.notice != "" {
+        let w = std.num.min(c.w-64,measure(c,s.notice,8)+59)
+        let x = (c.w-w)/2
+        let y = c.h-78
+        floating(c,mut hits,x,y,w,43)
+        label(c,x+16,y,w-48,43,s.notice,8,PAPER,0)
+        symbol(c,14,x+w-35,y,29,43,0xe711,SOFT)
+        target(mut hits,17,x,y,w,43)
+    }
+    if s.tip && s.hovered != 0 && !s.dragging && s.pressed == 0 {
+        let text = help_text(c,s)
+        if text == "" { return }
+        let w = std.num.min(c.w-30,measure(c,text,11)+20)
+        let x = std.num.min(c.w-w-9,std.num.max(9i32,s.mx-w/2))
+        let y = if s.my+56 < c.h { s.my+21 } else { s.my-37 }
+        card(c,x,y,w,27,6,0x30333e,0x474b58)
+        label(c,x+7,y,w-14,27,text,11,PAPER,1)
+    }
+}

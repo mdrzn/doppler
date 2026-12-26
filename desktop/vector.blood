@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// GDI+ paths use device-independent units. Text and bitmaps use the same
+// transform via px(). Segments of a chart never overshoot their endpoints.
+priv fn path() -> u64 needs { Win } {
+    let p = 0u64
+    let _ = Win.path(0,mut p)
+    p
+}
+
+priv fn color(value: u32) -> u32 { value | 0xff000000 }
+
+priv fn tint(bg: u32, fg: u32, pct: u32) -> u32 {
+    let result = 0u32
+    for bit in [0u32,8,16] {
+        let v = ((bg >> bit) & 255) * (100-pct) + ((fg >> bit) & 255)*pct
+        result |= (v/100) << bit
+    }
+    result
+}
+
+priv fn solid_path(c: Canvas, p: u64, col: u32) needs { Win } {
+    let b = 0u64
+    if Win.solid(color(col),mut b) != 0 { return }
+    let _ = Win.path_fill(c.g,b,p)
+    let _ = Win.free_brush(b)
+}
+
+priv fn paint_gradient(c: Canvas, p: u64, y: i32, h: i32, start: u32, end: u32) needs { Win } {
+    let b = 0u64
+    // GpRect uses origin and size instead of RECT's opposite corners.
+    let area = Box { l: 0, t: y, r: c.w, b: std.num.max(1i32,h) }
+    if Win.gradient(area,start,end,1,1,mut b) != 0 { return }
+    let _ = Win.path_fill(c.g,b,p)
+    let _ = Win.free_brush(b)
+}
+
+priv fn ink_path(c: Canvas, p: u64, col: u32, weight: f32) needs { Win } {
+    let pen = 0u64
+    if Win.mk_pen(color(col),weight,0,mut pen) != 0 { return }
+    let _ = Win.join(pen,2)
+    let _ = Win.cap(pen,2,2,2)
+    let _ = Win.stroke(c.g,pen,p)
+    let _ = Win.free_pen(pen)
+}
+
+priv fn rounded_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> u64 needs { Win } {
+    let p = path()
+    let d = std.num.min(r*2.0,std.num.min(w,h))
+    let _ = Win.add_arc(p,x,y,d,d,180.0,90.0)
+    let _ = Win.add_arc(p,x+w-d,y,d,d,270.0,90.0)
+    let _ = Win.add_arc(p,x+w-d,y+h-d,d,d,0.0,90.0)
+    let _ = Win.add_arc(p,x,y+h-d,d,d,90.0,90.0)
+    let _ = Win.close_path(p)
+    p
+}
+
+priv fn tile(c: Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) needs { Win } {
+    if w <= 0 || h <= 0 { return }
+    let p = rounded_path(x.to_f32(),y.to_f32(),w.to_f32(),h.to_f32(),r.to_f32())
+    solid_path(c,p,col)
+    let _ = Win.free_path(p)
+}
+
+priv fn card(c: Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, bg: u32, line: u32) needs { Win } {
+    if w <= 1 || h <= 1 { return }
+    let p = rounded_path(x.to_f32()+0.5,y.to_f32()+0.5,(w-1).to_f32(),(h-1).to_f32(),r.to_f32()-0.5)
+    solid_path(c,p,bg)
+    ink_path(c,p,line,1.0)
+    let _ = Win.free_path(p)
+}
+
+priv fn circle(c: Canvas, x: f32, y: f32, radius: f32, col: u32) needs { Win } {
+    let b = 0u64
+    if Win.solid(color(col),mut b) != 0 { return }
+    let _ = Win.paint_ellipse(c.g,b,x-radius,y-radius,radius*2.0,radius*2.0)
+    let _ = Win.free_brush(b)
+}
+
+priv fn dot(c: Canvas, x: i32, y: i32, d: i32, col: u32) needs { Win } {
+    let r = d.to_f32()/2.0
+    circle(c,x.to_f32()+r,y.to_f32()+r,r,col)
+}
+
+priv fn line(c: Canvas, x: i32, y: i32, x2: i32, y2: i32, weight: f32, col: u32) needs { Win } {
+    let p = path()
+    let _ = Win.add_line(p,x.to_f32(),y.to_f32(),x2.to_f32(),y2.to_f32())
+    ink_path(c,p,col,weight)
+    let _ = Win.free_path(p)
+}
+
+priv fn wave(c: Canvas, x: i32, y: i32, col: u32) needs { Win } {
+    let heights = [4i32,12,19,10,26,15,7]
+    for i in 0u64..7 {
+        let ht = heights[i]
+        let p = rounded_path((x+4*i.to_i32()).to_f32(),(y+13).to_f32()-ht.to_f32()/2.0,2.7,ht.to_f32(),1.35)
+        paint_gradient(c,p,y,26,color(0xff9a78),color(col))
+        let _ = Win.free_path(p)
+    }
+}
+
+priv fn graph(c: Canvas, values: Vec<f64>, x: i32, y: i32, w: i32, h: i32, col: u32, span: u64,
+    peak: f64, shaded: bool, weight: f32) needs { Win } {
+    if values.is_empty() || w < 5 || h < 3 || peak <= 0.0 { return }
+    let n = std.num.min(span,values.len())
+    let p = path()
+    defer { let _ = Win.free_path(p) }
+    let right = (x+w).to_f32()
+    let bottom = (y+h).to_f32()
+    let dx = w.to_f32()/std.num.max(1u64,n-1).to_f32()
+    let last_x = right
+    let last_y = bottom
+    for i in 0..n {
+        let value = std.num.min(peak,std.num.max(0.0,values[values.len()-n+i]))
+        let a = right-(n-i-1).to_f32()*dx
+        let b = bottom-(h.to_f64()*value/peak).to_f32()
+        if i > 0 {
+            let tension = std.num.min(dx*0.36,9.0)
+            let _ = Win.curve(p,last_x,last_y,last_x+tension,last_y,a-tension,b,a,b)
+        }
+        last_x = a
+        last_y = b
+    }
+    if n > 1 {
+        ink_path(c,p,col,weight)
+        if shaded {
+            let _ = Win.add_line(p,last_x,last_y,last_x,bottom+1.0)
+            let _ = Win.add_line(p,last_x,bottom+1.0,x.to_f32(),bottom+1.0)
+            let _ = Win.close_path(p)
+            paint_gradient(c,p,y,h+1,0x52000000 | col,0x05000000 | col)
+        }
+    }
+    circle(c,last_x,last_y,weight+0.65,col)
+}
+
+priv fn trace(c: Canvas, s: Screen, series: u64, x: i32, y: i32, w: i32, h: i32, col: u32, span: u64, peak: f64) needs { Win } {
+    if series < s.history.len() {
+        graph(c,s.history[series],x,y,w,h,col,span,peak,true,1.65)
+    }
+}

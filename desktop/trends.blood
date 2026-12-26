@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Keep 24 observations per process. Each refresh rebuilds the PID index
+// for just one environment, dropping exited or inaccessible processes.
+priv struct Trend {
+    priv stamp: u64
+    priv used: u64 = 0
+    priv index: u64 = 0
+    priv cpu: [f64;24] = [0.0;24]
+    priv memory: [u64;24] = [0u64;24]
+}
+
+priv struct Trends {
+    priv origin: str
+    priv linux: bool
+    priv entries: Map<u64,Trend> = Map.new()
+}
+
+priv fn trend_slot(s: Screen, index: u64) -> Option<u64> {
+    for k in 0..s.trends.len() {
+        let v = s.trends[k]
+        if v.origin == s.sources[index].name && v.linux == (index != 0) { return .Some(k) }
+    }
+    .None
+}
+
+priv fn capture_trends(mut s: Screen, index: u64) {
+    let source = s.sources[index]
+    let slot = trend_slot(s,index) ?? s.trends.len()
+    if slot == s.trends.len() {
+        s.trends.push(Trends { origin: source.name.clone(), linux: index != 0 })
+    }
+    let fresh: Map<u64,Trend> = Map.with_capacity(std.num.min(8192u64,source.rows.len()))
+    for r in source.rows {
+        if r.stamp == 0 || r.state == "Restricted" { continue }
+        // Limit auxiliary history if a guest has an unusually large PID space.
+        if fresh.len() >= 8192 { break }
+        let v = s.trends[slot].entries.remove(r.pid) ?? Trend { stamp: r.stamp }
+        if v.stamp != r.stamp { v = Trend { stamp: r.stamp } }
+        v.cpu[v.index] = r.cpu
+        v.memory[v.index] = r.memory
+        v.used = std.num.min(24u64,v.used+1)
+        v.index = (v.index+1)%24
+        fresh.insert(r.pid,move v)
+    }
+    s.trends[slot].entries = move fresh
+}
+
+priv fn discard_inactive(mut s: Screen) {
+    let n = s.trends.len()
+    for i in 0..n {
+        let k = n-1-i
+        if !s.trends[k].linux { continue }
+        let keep = for j in 1..s.sources.len() {
+            if s.sources[j].name == s.trends[k].origin { break true }
+        } else { false }
+        if !keep && (try s.trends.remove(k)) is .Err(_) { return }
+    }
+}
+
+priv fn trend_values(s: Screen, it: model.Item, cpu: bool) -> Vec<f64> {
+    let row = s.sources[it.source].rows[it.index]
+    let slot = trend_slot(s,it.source) ?? return []
+    let .Some(v) = s.trends[slot].entries.get_view(row.pid) else { return [] }
+    if v.stamp != row.stamp { return [] }
+    let result = Vec.with_capacity<f64>(v.used)
+    for i in 0..v.used {
+        let j = (24+v.index-v.used+i)%24
+        result.push(if cpu { v.cpu[j] } else { v.memory[j].to_f64() })
+    }
+    result
+}

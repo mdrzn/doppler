@@ -43,6 +43,12 @@ foreach ($source in $snapshot.sources) {
         if ($row.pid -le 0 -or !$ids.Add($row.pid) -or $row.cpu -lt 0 -or $row.cpu -gt 100) {
             throw "Unexpected process record in $($source.name)."
         }
+        if ($null -eq $row.io_read -or $null -eq $row.io_write -or
+            (($row.io_read -lt 0 -or $row.io_write -lt 0) -and
+             ($row.io_read -ne -1 -or $row.io_write -ne -1))) {
+            throw "Unexpected I/O counters in $($source.name)."
+        }
     }
-    Write-Output "$($source.name)  $($ids.Count) processes"
+    $readable = @($source.rows | Where-Object { $_.io_read -ge 0 -and $_.io_write -ge 0 }).Count
+    Write-Output "$($source.name)  $($ids.Count) processes, $readable with I/O counters"
 }

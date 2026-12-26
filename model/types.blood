@@ -11,6 +11,10 @@ pub struct Row {
     pub stamp: u64 = 0
     pub cpu: f64 = 0.0
     pub memory: u64 = 0
+    // Bytes transferred per second, including cached and non-disk I/O.
+    // A negative value marks an unavailable or incomplete sample.
+    pub io_read: f64 = -1.0
+    pub io_write: f64 = -1.0
     pub project: str = ""
     pub threads: u64 = 0
     pub state: str = ""

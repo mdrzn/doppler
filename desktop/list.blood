@@ -1,135 +1,258 @@
 // SPDX-License-Identifier: MIT
 namespace desktop
 
-priv fn columns(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
-    let x = main_x(c.w)
-    let w = c.w-x-24
-    let selected_all = s.query.scope == 0
-    button(c,mut hits,12,x,166,52,"All",selected_all,s.hovered)
-    button(c,mut hits,13,x+58,166,91,"Windows",s.query.scope == 1,s.hovered)
-    button(c,mut hits,14,x+155,166,72,"WSL 2",s.query.scope == 2,s.hovered)
-    let info = if s.query.origin != "" { "${s.query.origin}   ·   ${s.items.len()}" } else { "${s.items.len()} processes" }
-    label(c,x+244,166,w-365,32,info,6,SOFT,0)
-    button(c,mut hits,15,c.w-128,166,104,"Tree view",s.query.tree,s.hovered)
+// Keep numeric columns anchored to the right as the inspector opens.
+// The process name receives all remaining space.
+@derive(Copy)
+priv struct Columns {
+    priv x: i32
+    priv parent: i32
+    priv src: i32
+    priv pid: i32
+    priv cpu: i32
+    priv ram: i32
+    priv io: i32
+    priv extra: i32
+    priv end: i32
+}
 
-    let names = ["Name","Environment","PID","CPU","Memory",if s.page == 2 { "Project" } else { "Threads" }]
-    let order = [0u64,1,4,2,3,if s.page == 2 { 6u64 } else { 5u64 }]
-    let edges = [0i32,34,52,61,72,87,100]
-    for i in 0u64..6 {
-        let start = x+w*edges[i]/100
-        let width = x+w*edges[i+1]/100-start
-        let id = 20+order[i]
+priv fn columns(x: i32, w: i32, agents: bool) -> Columns {
+    let end = x+w-12
+    let extra = end-(if w < 748 { 0i32 } else if agents { std.num.min(190i32,w/6) } else if w < 1070 { 0i32 } else { std.num.min(120i32,w/9) })
+    let io = extra-if w >= 675 && (!agents || w < 748 || w >= 1020) { std.num.max(112i32,w/10) } else { 0i32 }
+    let small = w < 575
+    let wide = w >= 1360
+    let ram = io-std.num.max(if small { 97i32 } else { 108i32 },w*(if wide { 14i32 } else { 16i32 })/100)
+    let cpu = ram-std.num.max(if small { 68i32 } else { 87i32 },if wide { w*11/100 } else { w/8 })
+    let pid = cpu-if w < 500 { 0i32 } else if small { 71i32 } else { std.num.max(81i32,w/12) }
+    let src = pid-if small { 50i32 } else if wide { w*13/100 } else { std.num.max(118i32,w*16/100) }
+    let parent = src-if wide { w*15/100 } else { 0i32 }
+    Columns { x,parent,src,pid,cpu,ram,io,extra,end }
+}
+
+priv fn column_names(c: Canvas, s: Screen, mut hits: Vec<Hit>, b: Columns, y: i32) needs { Win } {
+    let names = ["Process name","Parent",if b.pid-b.src < 100 { "OS" } else { "Environment" },"PID","CPU","Memory","I/O",if s.page == 2 { "Project" } else { "Threads" }]
+    let order = [0u64,7,1,4,2,3,8,if s.page == 2 { 6u64 } else { 5u64 }]
+    let edges = [b.x,b.parent,b.src,b.pid,b.cpu,b.ram,b.io,b.extra,b.end]
+    tile(c,b.x,y,b.end+12-b.x,34,7,0x1b1d23)
+    for i in 0u64..8 {
+        let start = edges[i]
+        let width = edges[i+1]-start
+        if width <= 0 { continue }
+        let id = if order[i] == 7 { 74u64 } else if order[i] == 8 { 75u64 } else { 20+order[i] }
         let active = order[i] == s.query.order
-        let name = if active && s.query.reverse { "${names[i]}  ↓" } else if active { "${names[i]}  ↑" } else { names[i] }
-        let color = if active { RED } else if s.hovered == id { PAPER } else { SOFT }
-        label(c,start+5,205,width-10,32,name,2,color,if i > 1 { 2u32 } else { 0u32 })
-        target(mut hits,id,start,204,width,35)
+        if s.hovered == id { tile(c,start,y,width,34,6,HOVER) }
+        let col = if active { PAPER } else if s.hovered == id { PAPER } else { SOFT }
+        let shift = if active { 17i32 } else { 0i32 }
+        let right = i > 2
+        let pad = if i == 0 { 14i32 } else { 6i32 }
+        label(c,start+pad,y,width-pad-6-shift,34,names[i],2,col,if right { 2u32 } else { 0u32 })
+        if active {
+            let arrow = if right { edges[i+1]-19 } else { start+pad+measure(c,names[i],2)+5 }
+            symbol(c,14,arrow,y,14,34,if s.query.reverse { 0xe74bu16 } else { 0xe74au16 },RED)
+        }
+        target(mut hits,id,start,y,width,34)
     }
-    fill(c,x,TOP-1,w,1,EDGE)
 }
 
-priv fn row_line(c: Canvas, s: Screen, it: model.Item, y: i32, id: u64) needs { Win } {
+priv fn environment(c: Canvas, x: i32, y: i32, width: i32, name: str, win: bool) needs { Win } {
+    let color = source_color(name,win)
+    if width < 72 {
+        source_mark(c,x+3,y+4,name,win,BG)
+        return
+    }
+    let w = std.num.min(width,measure(c,name,2)+38)
+    let bg = tint(BG,color,10)
+    tile(c,x,y,w,24,6,bg)
+    source_mark(c,x+7,y+4,name,win,bg)
+    label(c,x+28,y,w-34,24,name,2,tint(PAPER,color,79),0)
+}
+
+priv fn row_line(c: Canvas, s: Screen, index: u64, y: i32, b: Columns, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let it = s.items[index]
     let src = s.sources[it.source]
-    let r = src.rows[it.index]
-    let x = main_x(c.w)
-    let w = c.w-x-24
-    let active = selected(s,it)
-    let clr = if it.source == 0 { ICE } else { MINT }
-    let restricted = r.state == "Restricted"
-    if active || s.hovered == id {
-        fill(c,x-4,y,w+8,ROW,if active { 0x302529u32 } else { 0x1d2128u32 })
+    let row = src.rows[it.index]
+    let h = row_height(s)
+    let mid = y+h/2
+    let width = b.end+12-b.x
+    let mark = selected(s,it)
+    let hover = s.hovered == 1000+index || s.hovered == FOLD+index
+    let restricted = row.state == "Restricted"
+    let x = b.x
+    let bg = if mark { 0x332427u32 } else if hover { 0x1f2229u32 } else { BG }
+    target(mut hits,1000+index,x,y,width,h)
+    if mark || hover {
+        tile(c,x,y,width,h,7,bg)
+        if mark { tile(c,x,y+7,3,h-14,2,RED) }
+    } else { hairline(c,x+10,y+h-1,width-20,0x202229) }
+    let tree = s.query.tree && s.query.text == ""
+    let depth = std.num.min(std.num.max(0i32,(b.parent-b.x-147)/15),std.num.min(9u64,it.depth).to_i32())
+    let a = x+14+depth*15
+    if tree && depth > 0 {
+        fill(c,a-3,y,1,h/2,BORDER)
+        fill(c,a-3,mid,6,1,BORDER)
     }
-    fill(c,x,y+ROW-1,w,1,0x20232b)
-    if active { fill(c,x-4,y+1,3,ROW-3,RED) }
-    let indent = std.num.min(6u64,it.depth).to_i32()*12
-    let a = x+5+indent
-    if it.depth > 0 {
-        fill(c,a-9,y,1,18,0x49505d)
-        fill(c,a-9,y+17,6,1,0x49505d)
+    if tree && has_children(s,index) {
+        let folded = key_in(s,it,s.folds) is .Some(_)
+        symbol(c,14,a-5,y,19,h,if folded { 0xe76cu16 } else { 0xe70du16 },if hover { PAPER } else { SOFT })
+        target(mut hits,FOLD+index,a-6,y,22,h)
     }
-    let agent = model.agent_name(r.name)
-    if agent || it.source != 0 {
-        // Use the same terminal chevron in either environment.
-        let ink = if agent { AMBER } else { clr }
-        tile(c,a+1,y+9,19,17,4,if agent { 0x453222u32 } else { 0x16352fu32 })
-        label(c,a+2,y,18,ROW,">_",7,ink,1)
-    } else {
-        glyph(c,a,y,20,ROW,if restricted { 0xe72eu16 } else { 0xe737u16 },if restricted { MUTED } else { clr })
+    let left = a+if tree { 16i32 } else { 0i32 }
+    let size = if s.prefs.compact { 18i32 } else { 22i32 }
+    process_mark(c,row,it.source == 0,left,mid-size/2,size,mut icons)
+    let name_x = left+size+11
+    let pinned = key_in(s,it,s.pinned) is .Some(_)
+    let room = b.parent-name_x-9-(if pinned { 20i32 } else { 0i32 })
+    label(c,name_x,y,room,h,row.name,if mark { 1u64 } else { 0u64 },PAPER,0)
+    if pinned { symbol(c,14,b.parent-24,y,16,h,0xe840,RED) }
+    if b.parent < b.src {
+        let p = parent_item(s,it)
+        let name = if p is .Some(item) { src.rows[item.index].name.clone() } else { "—" }
+        let pid = if row.ppid > 0 { "${row.ppid}" } else { "" }
+        let space = b.src-b.parent
+        label(c,b.parent+6,y,space-91,h,name,6,SOFT,0)
+        label(c,b.src-85,y,65,h,pid,16,MUTED,2)
     }
-    label(c,a+28,y,w*34/100-42-indent,ROW,r.name,0,PAPER,0)
-    let x1 = x+w*34/100
-    let x2 = x+w*52/100
-    let x3 = x+w*61/100
-    let x4 = x+w*72/100
-    let x5 = x+w*87/100
-    dot(c,x1+5,y+15,6,clr)
-    label(c,x1+19,y,x2-x1-21,ROW,src.name,6,clr,0)
-    label(c,x2,y,x3-x2-5,ROW,"${r.pid}",7,SOFT,2)
-    if r.cpu >= 0.1 {
-        let span = std.num.min(1.0,r.cpu/25.0)*(x4-x3-12).to_f64()
-        fill(c,x3+7,y+6,span.to_i32(),ROW-12,0x402529)
+    environment(c,b.src+5,mid-12,b.pid-b.src-10,src.name,it.source == 0)
+    label(c,b.pid,y,b.cpu-b.pid-6,h,"${row.pid}",7,MUTED,2)
+    if !restricted && b.ram-b.cpu >= 110 {
+        let recent = trend_values(s,it,true)
+        let peak = max_value(recent,0.0)
+        let track = b.ram-b.cpu-80
+        if peak >= 0.05 && recent.len() > 1 {
+            graph(c,recent,b.cpu+13,mid-8,track,16,RED,20,std.num.max(1.0,peak)*1.12,false,1.15)
+        } else { hairline(c,b.cpu+12,mid+4,track,tint(bg,SOFT,17)) }
     }
-    let cpu = if restricted { "—" } else { "${num1(r.cpu)}%" }
-    label(c,x3,y,x4-x3-5,ROW,cpu,0,if r.cpu >= 1.0 { RED } else { SOFT },2)
-    label(c,x4,y,x5-x4-5,ROW,mem(r.memory),0,PAPER,2)
-    let extra = if s.page == 2 { if r.project == "" { "—" } else { r.project } } else { "${r.threads}" }
-    label(c,x5+3,y,x+w-x5-8,ROW,extra,6,SOFT,2)
+    let cpu = if restricted { "—" } else { "${num1(row.cpu)}%" }
+    label(c,b.cpu+6,y,b.ram-b.cpu-12,h,cpu,if row.cpu >= 1.0 { 8u64 } else { 6u64 },if row.cpu >= 1.0 { RED } else { SOFT },2)
+    if row.memory > 0 && b.io-b.ram >= 135 && src.total > 0 {
+        let track = b.io-b.ram-105
+        let frac = std.num.min(1.0,row.memory.to_f64()/s.peak_ram.to_f64())
+        tile(c,b.ram+15,mid-2,track,4,2,tint(bg,ICE,16))
+        tile(c,b.ram+15,mid-2,std.num.max(2i32,(frac*track.to_f64()).to_i32()),4,2,ICE)
+    }
+    label(c,b.ram+6,y,b.io-b.ram-12,h,mem(row.memory),if s.query.order == 3 { 8u64 } else { 6u64 },PAPER,2)
+    if b.io < b.extra {
+        let total = model.io_total(row)
+        let text = if total < 0.0 { "—" } else { rate(total) }
+        let ink = if total >= 1048576.0 { AMBER } else if total <= 0.0 { MUTED } else { SOFT }
+        label(c,b.io+5,y,b.extra-b.io-11,h,text,if s.query.order == 8 { 8u64 } else { 6u64 },ink,2)
+    }
+    let extra = if s.page == 2 { if row.project == "" { "—" } else { row.project } } else { "${row.threads}" }
+    label(c,b.extra+5,y,b.end-b.extra-11,h,extra,6,SOFT,2)
 }
 
-priv fn footer(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+priv fn thumb_height(height: i32, n: u64, count: u64) -> i32 {
+    if n <= count { return height }
+    std.num.max(30i32,height*count.to_i32()/n.to_i32())
+}
+
+// Pointer travel within a list changes two rows. Reuse the backing
+// surface and the hit targets from the previous full layout. Menus,
+// translucent overlays and changes to geometry require a full redraw.
+priv fn repaint_hover(hwnd: u64, s: Screen, frame: Surface, mut icons: AppIcons, old: u64) -> bool needs { Win, IconApi } {
+    if !is_list(s) || s.grouped || s.menu != 0 || !s.notice.is_empty() || s.dragging || s.selecting ||
+        s.tip || s.pressed != 0 || s.keyboard != 0 || frame.dc == 0 || frame.fonts.is_empty() { return false }
+    if old < 1000 || old >= FOLD || s.hovered < 1000 || s.hovered >= FOLD { return false }
+    let b = Box {}
+    if Win.size(hwnd,mut b) == 0 || b.r != frame.width || b.b != frame.height || ui_scale(hwnd,b) != frame.dpi { return false }
+    let h = (b.b*96+frame.dpi-1)/frame.dpi
+    let w = workspace_width(s,s.host_width)
+    let x = main_x(w)
+    let span = table_width(s,w)
+    if s.picked is .Some(_) && w-pane_width(w) < x+span { return false }
+    let from = s.offset
+    let until = std.num.min(s.items.len(),from+capacity(s,h))
+    let redraw = [old-1000,s.hovered-1000]
+    for i in redraw { if i < from || i >= until { return false } }
+    let c = Canvas { full: s.host_width, maximized: false, dc: frame.dc, g: frame.gfx,
+        dpi: frame.dpi, w, h, fonts: frame.fonts.clone() }
+    let dest = Win.get_dc(hwnd)
+    if dest == 0 { return false }
+    defer { let _ = Win.release(hwnd,dest) }
+    let cols = columns(x,span,s.page == 2)
+    let step = row_height(s)
+    let unused: Vec<Hit> = []
+    for i in redraw {
+        let y = list_y(s,h)+36+(i-from).to_i32()*step
+        fill(c,x,y,span,step,BG)
+        row_line(c,s,i,y,cols,mut unused,mut icons)
+        let area = rect(c,x,y,span,step)
+        let _ = Win.blit(dest,area.l,area.t,area.r-area.l,area.b-area.t,frame.dc,area.l,area.t,0x00cc0020)
+    }
+    true
+}
+
+priv fn list_foot(s: Screen) -> i32 { if s.page == 3 { DOCKER_FOOT } else { FOOT } }
+
+priv fn scrollbar(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, top: i32, n: u64, count: u64) needs { Win } {
+    if n <= count { return }
+    let height = c.h-list_foot(s)-top
+    let thumb = thumb_height(height,n,count)
+    let shift = (height-thumb)*std.num.min(n-count,s.offset).to_i32()/(n-count).to_i32()
+    let wide = s.hovered == 31 || (s.dragging && !s.drag_apps)
+    if wide { tile(c,x-4,top,9,height,4,PANEL) }
+    tile(c,if wide { x-3 } else { x-2 },top+shift,if wide { 7i32 } else { 5i32 },thumb,3,if wide { MUTED } else { 0x434751u32 })
+    target(mut hits,31,x-7,top,15,height)
+}
+
+priv fn footer(c: Canvas, s: Screen, mut hits: Vec<Hit>, n: u64, start: u64, count: u64) needs { Win } {
     let x = main_x(c.w)
     let y = c.h-FOOT
-    let w = c.w-x-24
-    fill(c,x,y,w,1,EDGE)
-    if selected_row(s) is .Some(it) {
-        let src = s.sources[it.source]
-        let r = src.rows[it.index]
-        let state = if r.state == "" { "Windows" } else { r.state }
-        let project = if r.project == "" { "" } else { "   ·   ${r.project}" }
-        label(c,x,y+5,w-140,24,"${r.name}   /   ${src.name}",1,PAPER,0)
-        label(c,x,y+27,w-140,22,"PID ${r.pid}    ·    Parent ${r.ppid}    ·    $state$project",6,SOFT,0)
-        if r.can_end {
-            button(c,mut hits,30,c.w-128,y+13,104,"End task",true,s.hovered)
-        } else { label(c,c.w-161,y,137,FOOT,"Read only",1,MUTED,2) }
-    } else {
-        for src in s.sources {
-            if src.error != "" {
-                label(c,x,y,w,FOOT,"${src.name}    ${src.error}",6,AMBER,0)
-                return
-            }
+    let w = table_width(s,c.w)
+    hairline(c,side(c.w),y,w+gap(c.w)*2,EDGE)
+    let page = if n > 0 { "${start+1}–${std.num.min(n,start+count)} of $n" } else { "0 results" }
+    label(c,x+w-146,y,146,FOOT,page,11,MUTED,2)
+    for src in s.sources {
+        if src.error != "" {
+            label(c,x,y,w-157,FOOT,"${src.name}    ${src.error}",11,AMBER,0)
+            target(mut hits,65,x,y,w-152,FOOT)
+            return
         }
-        let hint = if s.page == 2 { "Agent names and their child processes. Project names come from Git folders in WSL." }
-            else { "Select a process for details    ·    Ctrl+F  Search    ·    Space  Pause    ·    F5  Refresh" }
-        label(c,x,y,w,FOOT,hint,6,MUTED,0)
+    }
+    if s.group_back && metrics(s,c.h) {
+        label(c,x,y,w-154,FOOT,"Shared pages can appear in more than one process.",11,MUTED,0)
+    } else if s.query.scope != 0 || !s.query.text.is_empty() {
+        let text = if s.query.origin != "" { s.query.origin } else if s.query.scope == 1 { "Windows" }
+            else if s.query.scope == 2 { "WSL 2" } else { "Search" }
+        label(c,x,y,124,FOOT,text,2,SOFT,0)
+        let a = x+std.num.min(124i32,measure(c,text,2))+12
+        label(c,a,y,114,FOOT,if s.group_back && !s.from_panel { "All applications" } else { "Clear filters" },2,if s.hovered == 49 { PAPER } else { RED },0)
+        target(mut hits,49,a,y,114,FOOT)
+    } else {
+        let msg = if s.page == 2 { "Matching agents and their child processes" } else if s.picked is .Some(_) {
+            "Ctrl+C   Copy PID      ·      Ctrl+D   Pin      ·      Esc   Close"
+        } else { "Select a process for details      ·      Right-click for actions" }
+        label(c,x,y,w-154,FOOT,msg,11,MUTED,0)
     }
 }
 
-priv fn scrollbar(c: Canvas, s: Screen, mut hits: Vec<Hit>, top: i32, n: u64, count: u64) needs { Win } {
-    if n <= count { return }
-    let height = c.h-FOOT-top
-    let thumb = std.num.max(24i32,height*count.to_i32()/n.to_i32())
-    let shift = (height-thumb)*std.num.min(n-count,s.offset).to_i32()/(n-count).to_i32()
-    tile(c,c.w-13,top,5,height,2,0x20242b)
-    tile(c,c.w-13,top+shift,5,thumb,2,if s.hovered == 31 { SOFT } else { 0x515965u32 })
-    target(mut hits,31,c.w-20,top,20,height)
-}
-
-priv fn processes(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
-    columns(c,s,mut hits)
-    let count = capacity(c.h)
-    let n = s.items.len()
+priv fn processes(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let y = list_y(s,c.h)
+    let top = y+36
     let x = main_x(c.w)
+    let w = table_width(s,c.w)
+    let b = columns(x,w,s.page == 2)
+    column_names(c,s,mut hits,b,y)
+    let count = capacity(s,c.h)
+    let n = s.items.len()
+    let start = std.num.min(scroll_limit(s,c.h),s.offset)
     if n == 0 {
-        let hint = if s.query.text != "" { "No matching processes" } else if s.query.scope == 2 && s.sources.len() <= 1 { status_wsl(s) }
-            else if s.page == 2 { "No recognized coding agents" } else { "No processes in this view" }
-        label(c,x,TOP,c.w-x-24,c.h-FOOT-TOP,hint,1,SOFT,1)
+        let guest = s.query.scope == 2 && s.sources.len() <= 1
+        let invalid = !s.query.exact && !model.valid_search(s.query.text)
+        let info = if invalid { "Check the filter value" } else if s.query.text != "" { "No matching processes" } else if guest { "WSL 2    ${status_wsl(s)}" }
+            else if s.page == 2 { "No recognized agents are running" } else { "No processes in this view" }
+        let y0 = (top+c.h-FOOT)/2
+        symbol(c,15,x,y0-56,w,30,0xe721,MUTED)
+        label(c,x,y0-18,w,26,info,12,SOFT,1)
+        if invalid { button(c,mut hits,19,x+w/2-68,y0+24,136,"Filter examples",false,s.hovered) }
+        else if guest || s.query.text != "" || s.query.scope != 0 { button(c,mut hits,49,x+w/2-61,y0+24,122,"Clear filters",false,s.hovered) }
     }
-    let start = if count >= n { 0u64 } else { std.num.min(s.offset,n-count) }
     for i in start..std.num.min(n,start+count) {
-        let y = TOP+(i-start).to_i32()*ROW
-        row_line(c,s,s.items[i],y,1000+i)
-        target(mut hits,1000+i,x-4,y,c.w-x-20,ROW)
+        let row_y = top+(i-start).to_i32()*row_height(s)
+        row_line(c,s,i,row_y,b,mut hits,mut icons)
     }
-    scrollbar(c,s,mut hits,TOP,n,count)
-    footer(c,s,mut hits)
+    scrollbar(c,s,mut hits,x+w+8,top,n,count)
+    footer(c,s,mut hits,n,start,count)
+    if selected_row(s) is .Some(it) { inspector(c,s,it,mut hits,mut icons) }
 }

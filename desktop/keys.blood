@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn focus_query(mut s: Screen) {
+    if !is_list(s) { toggle_page(mut s,0) }
+    s.anchor = 0
+    s.edit_at = s.query.text.len()
+    s.search = true
+    s.caret_on = true
+    s.blink = 0
+}
+
+priv fn leave_group(mut s: Screen) {
+    if s.group_back {
+        s.query.scope = s.group_scope
+        s.query.origin = s.group_origin.clone()
+    }
+    s.query.exact = false
+    s.group_back = false
+    s.group_focus = 0
+    s.group_offset = 0
+}
+
+priv fn reset_text(mut s: Screen) {
+    s.edit_at = 0
+    s.anchor = 0
+    leave_group(mut s)
+    s.query.text = ""
+    s.high = 0
+    s.offset = 0
+}
+
+priv fn next_char(text: str, pos: u64) -> u64 {
+    for i in pos+1..text.len() { if text.floor_char_boundary(i) == i { return i } }
+    text.len()
+}
+
+priv fn replace_text(mut s: Screen, add: str) {
+    let a = std.num.min(s.anchor,s.edit_at)
+    let b = std.num.max(s.anchor,s.edit_at)
+    let occupied = s.query.text.len()-(b-a)
+    let remaining = CLIP_QUERY_BYTES-std.num.min(occupied,CLIP_QUERY_BYTES)
+    let count = add.floor_char_boundary(std.num.min(remaining,add.len()))
+    let head = s.query.text[0..a]
+    let tail = s.query.text[b..s.query.text.len()]
+    let next = "$head${add[0..count]}$tail"
+    leave_group(mut s)
+    s.query.text = move next
+    s.edit_at = a+count
+    s.anchor = s.edit_at
+    s.offset = 0
+    s.caret_on = true
+    s.blink = 0
+    refresh(mut s)
+}
+
+priv fn erase_text(mut s: Screen, back: bool) {
+    if s.anchor == s.edit_at {
+        if back {
+            if s.edit_at == 0 { return }
+            s.anchor = s.query.text.floor_char_boundary(s.edit_at-1)
+        } else { s.anchor = next_char(s.query.text,s.edit_at) }
+    }
+    replace_text(mut s,"")
+}
+
+priv fn type_code(mut s: Screen, code: u64) {
+    if !s.search { return }
+    if code == 8 { erase_text(mut s,true); return }
+    if code < 32 || code > 65535 || code == 127 { return }
+    if code >= 0xd800 && code < 0xdc00 { s.high = code.to_u16(); return }
+    let bytes: [u16;2] = [s.high,code.to_u16()]
+    let start = if s.high != 0 && code >= 0xdc00 && code < 0xe000 { 0u64 } else { 1u64 }
+    let ch = std.utf16.utf16_to_utf8_lossy(bytes[start..2])
+    s.high = 0
+    replace_text(mut s,ch)
+}
+
+priv fn move_cursor(mut s: Screen, key: u64, extend: bool) {
+    let at = s.edit_at
+    if key == 36 { s.edit_at = 0 }
+    else if key == 35 { s.edit_at = s.query.text.len() }
+    else if !extend && s.anchor != at {
+        s.edit_at = if key == 37 { std.num.min(at,s.anchor) } else { std.num.max(at,s.anchor) }
+    } else if key == 37 && at > 0 { s.edit_at = s.query.text.floor_char_boundary(at-1) }
+    else if key == 39 { s.edit_at = next_char(s.query.text,at) }
+    if !extend { s.anchor = s.edit_at }
+    s.caret_on = true
+}
+
+priv fn edit_key(mut s: Screen, hwnd: u64, key: u64, ctrl: bool) -> bool needs { Win, ClipboardApi } {
+    if ctrl && key == 65 { focus_query(mut s) }
+    else if ctrl && (key == 67 || key == 88) {
+        let a = std.num.min(s.anchor,s.edit_at)
+        let b = std.num.max(s.anchor,s.edit_at)
+        if b > a && copy_text(hwnd,s.query.text[a..b]) && key == 88 { replace_text(mut s,"") }
+    } else if ctrl && key == 86 {
+        let text = paste_query(hwnd)
+        if text != "" { replace_text(mut s,text) }
+    } else if key == 46 { erase_text(mut s,false) }
+    else if key == 8 { erase_text(mut s,true) }
+    else if key == 37 || key == 39 || key == 35 || key == 36 { move_cursor(mut s,key,Win.check_key(16)<0) }
+    else if key == 13 || key == 9 { s.search = false }
+    else { return false }
+    true
+}
+
+priv fn key_down(mut s: Screen, hwnd: u64, key: u64, h: i32) -> bool needs { Win, ClipboardApi, IconApi } {
+    let ctrl = Win.check_key(17) < 0
+    if s.menu != 0 {
+        if key == 27 || key == 112 { s.menu = 0 }
+        else if s.menu == 5 {
+            if key == 38 || key == 33 { scroll_logs(mut s,-3,h) }
+            if key == 40 || key == 34 { scroll_logs(mut s,3,h) }
+        }
+        // Destructive commands require a separate confirmation click.
+        return true
+    }
+    if ctrl && (key == 70 || key == 75) { focus_query(mut s); return true }
+    if ctrl && key == 76 && is_list(s) { s.search = false; s.menu = 8; s.keyboard = 85; return true }
+    if ctrl && key >= 49 && key <= 53 { toggle_page(mut s,key-49); return true }
+    if key == 112 { s.menu = 3; return true }
+    if key == 116 { reset_poll(mut s); return true }
+    if key == 27 {
+        if !s.search && s.picked is .Some(_) { s.picked = .None; return true }
+        if s.group_back && !s.search { back_to_groups(mut s); return true }
+        if s.search || s.query.text != "" {
+            s.search = false
+            reset_text(mut s)
+            refresh(mut s)
+        } else if s.query.scope != 0 { filter(mut s,0,"") }
+        else { s.container_id = "" }
+        return true
+    }
+    if s.search && edit_key(mut s,hwnd,key,ctrl) { return true }
+    if key == 32 && !s.search {
+        if s.paused { reset_poll(mut s) } else { s.paused = true }
+        return true
+    }
+    if s.page == 1 && (key == 37 || key == 38 || key == 39 || key == 40) {
+        s.overview = (s.overview+if key == 37 || key == 38 { 5u64 } else { 1u64 })%6
+        return true
+    }
+    if !is_list(s) { return false }
+    if s.grouped { return group_key(mut s,key,h) }
+    if key == 46 && !s.search { request_end(mut s) }
+    else if key == 67 && ctrl { copy_detail(mut s,hwnd,35) }
+    else if key == 68 && ctrl { step_pin(mut s) }
+    else if key == 33 || key == 34 || key == 35 || key == 36 || key == 38 || key == 40 {
+        s.search = false
+        navigate(mut s,key,h)
+    } else if key == 13 && !s.items.is_empty() && s.picked is .None { navigate(mut s,40,h) }
+    else if key == 37 || key == 39 {
+        for i in 0..s.items.len() {
+            if !selected(s,s.items[i]) { continue }
+            let it = s.items[i]
+            let folded = key_in(s,it,s.folds) is .Some(_)
+            if s.query.tree && has_children(s,i) && (key == 39) == folded { collapse(mut s,i) }
+            else if key == 37 && parent_item(s,it) is .Some(p) { jump(mut s,p,h) }
+            break
+        }
+    } else { return false }
+    true
+}
+
+priv fn scroll_logs(mut s: Screen, delta: i32, h: i32) {
+    let room = std.num.max(1i32,(std.num.min(570i32,h-92)-94)/20)
+    let limit = std.num.max(0i32,s.logs.len().to_i32()-room)
+    s.log_at = std.num.min(limit,std.num.max(0i32,s.log_at.to_i32()+delta)).to_u64()
+}

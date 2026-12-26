@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv shareable extern service IconApi {
+    fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn times(handle: u64, mut birth: u64, mut exit: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    fn path(handle: u64, flags: u32, @ptr mut name: [u16], mut count: u32) -> i32 = "QueryFullProcessImageNameW"
+    fn drive(@ptr root: [u16]) -> u32 = "GetDriveTypeW"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn extract(@ptr path: [u16], index: i32, flags: u32, mut large: u64, small: u64, size: u32) -> i32 = "SHDefExtractIconW"
+    fn draw(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, frame: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx"
+    fn destroy(icon: u64) -> i32 = "DestroyIcon"
+}
+
+priv const IMAGE_SLOTS: u64 = 256
+priv const ICON_SLOTS: u64 = 96
+
+priv struct ProcessImage {
+    priv pid: u64
+    priv birth: u64
+    priv path: str
+}
+
+priv struct AppIcon {
+    priv path: str
+    priv size: i32
+    priv handle: u64
+}
+
+// The two rings cache misses too. Only the artwork ring owns HICONs.
+// Processes using the same executable share an icon at a given DPI.
+priv struct AppIcons {
+    priv images: Vec<ProcessImage> = []
+    priv artwork: Vec<AppIcon> = []
+    priv next_image: u64 = 0
+    priv next_icon: u64 = 0
+}
+
+/// Query only a live process with the sampled birth time. This reads the
+/// path from the OS without opening the executable or following its path.
+priv fn app_path(row: model.Row) -> str needs { IconApi } {
+    if row.stamp == 0 || row.pid <= 4 || row.pid > std.u32.MAX.to_u64() { return "" }
+    let h = IconApi.open(0x1000, 0, row.pid.to_u32())
+    if h == 0 { return "" }
+    defer { let _ = IconApi.close(h) }
+    let (birth, exited, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+    if IconApi.times(h, mut birth, mut exited, mut kernel, mut user) == 0 ||
+        birth != row.stamp || exited != 0 { return "" }
+    for cap in [512u64, 32768] {
+        let buf = Vec.filled<u16>(cap, 0)
+        let count = cap.to_u32()
+        if IconApi.path(h, 0, mut buf.items.slice_mut(0, cap), mut count) != 0 && count.to_u64() < cap {
+            return std.utf16.utf16_to_utf8_strict(buf.view_of()[0..count.to_u64()]) ?? ""
+        }
+    }
+    ""
+}
+
+// Never pass UNC, device, stream or relative paths to the extractor.
+priv fn local_image_name(path: str) -> bool {
+    if path.len() < 8 || path.len() > 1024 { return false }
+    let drive = std.text.ascii_lower(path.byte(0))
+    if drive < 'a' || drive > 'z' || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    for i in 3..path.len() {
+        let c = path.byte(i)
+        if c == ':' || c == '/' || c == 0 { return false }
+        if c == '\\' && (path.byte(i - 1) == '.' || path.byte(i - 1) == '\\') { return false }
+    }
+    std.text.ascii_lower_str(path).ends_with(".exe")
+}
+
+priv fn extract_icon(path: str, size: i32) -> u64 needs { IconApi } {
+    if !local_image_name(path) { return 0 }
+    let units = wide(path)
+    let root: [u16; 4] = [units[0], units[1], units[2], 0]
+    if IconApi.drive(root) != 3 { return 0 } // DRIVE_FIXED
+    // Reject junctions, symbolic links and offline or recall-on-access
+    // placeholders, including those in parent directories.
+    for i in 3..units.len() {
+        let ch = units[i]
+        if ch != 92 && ch != 0 { continue }
+        units[i] = 0
+        let flags = IconApi.attributes(units.view_of())
+        units[i] = ch
+        if flags & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0 { return 0 }
+    }
+    // Read the first embedded resource at the actual pixel size. This
+    // avoids file associations, thumbnail providers and custom handlers.
+    let handle = 0u64
+    if IconApi.extract(units.view_of(), 0, 0, mut handle, 0, size.to_u32()) != 0 {
+        if handle != 0 { let _ = IconApi.destroy(handle) }
+        return 0
+    }
+    handle
+}
+
+priv fn image_slot(mut icons: AppIcons, row: model.Row) -> u64 needs { IconApi } {
+    for i in 0..icons.images.len() {
+        if icons.images[i].pid == row.pid && icons.images[i].birth == row.stamp { return i }
+    }
+    let image = ProcessImage { pid: row.pid, birth: row.stamp, path: app_path(row) }
+    let slot = icons.next_image
+    if icons.images.len() < IMAGE_SLOTS { icons.images.push(move image) }
+    else { icons.images[slot] = move image }
+    icons.next_image = (slot + 1) % IMAGE_SLOTS
+    slot
+}
+
+priv fn app_icon(mut icons: AppIcons, row: model.Row, size: i32) -> u64 needs { IconApi } {
+    let i = image_slot(mut icons, row)
+    if icons.images[i].path.is_empty() { return 0 }
+    for icon in icons.artwork {
+        if icon.size == size && icon.path == icons.images[i].path { return icon.handle }
+    }
+    let handle = extract_icon(icons.images[i].path, size)
+    let icon = AppIcon { path: icons.images[i].path.clone(), size, handle }
+    let slot = icons.next_icon
+    if icons.artwork.len() < ICON_SLOTS { icons.artwork.push(move icon) }
+    else {
+        let old = icons.artwork[slot].handle
+        if old != 0 { let _ = IconApi.destroy(old) }
+        icons.artwork[slot] = move icon
+    }
+    icons.next_icon = (slot + 1) % ICON_SLOTS
+    handle
+}
+
+priv fn draw_app(mut icons: AppIcons, dc: u64, x: i32, y: i32, size: i32, row: model.Row) -> bool needs { IconApi } {
+    if dc == 0 || row.stamp == 0 || size <= 0 || size > 256 { return false }
+    let icon = app_icon(mut icons, row, size)
+    icon != 0 && IconApi.draw(dc, x, y, icon, size, size, 0, 0, 3) != 0
+}
+
+priv fn release_icons(mut icons: AppIcons) needs { IconApi } {
+    for icon in icons.artwork {
+        if icon.handle != 0 { let _ = IconApi.destroy(icon.handle) }
+    }
+    icons = AppIcons {}
+}

@@ -2,16 +2,39 @@
 namespace desktop
 
 priv enum Job {
-    PollWsl
+    PollWsl(u64)
     EndTask { distro: str, pid: u64, stamp: u64 }
     Containers
     Control { id: str, action: str }
 }
 priv enum Update {
-    Linux(Vec<model.Source>)
+    Windows { source: model.Source, perf: model.Perf, requested: u64 }
+    Linux { sources: Vec<model.Source>, requested: u64 }
     Ended(str)
     Docker(model.Docker)
     Controlled { action: str, output: str }
+}
+priv linear struct LocalPipe {
+    priv sampler: host.WinSampler
+    priv queue: std.sync.Channel<u64>
+    priv out: std.sync.Sink<Update>
+}
+
+// Keep slow PDH drivers and per-process queries off the message thread.
+// One worker owns the query and all of its previous PID samples. The UI
+// requests at most one update at a time, independently of WSL and Docker.
+priv fn sample_windows(move pipe: LocalPipe) needs { host.Win, host.Pdh } {
+    let LocalPipe { sampler, queue, out } = move pipe
+    defer std.sync.Channel.release(move queue)
+    defer std.sync.Sink.release(move out)
+    let counters = host.Counters.new()
+    defer host.release_perf(mut counters)
+    let _ = host.perf(mut counters)
+    while (try queue.recv()) is .Ok(requested) {
+        let source = host.windows(mut sampler)
+        let perf = host.perf(mut counters)
+        if out.send(Update.Windows { source: move source, perf, requested }) is .Err(_) { break }
+    }
 }
 priv linear struct Pipe {
     priv queue: std.sync.Channel<Job>
@@ -26,7 +49,7 @@ priv fn sample(move pipe: Pipe) needs { std.sys.Process } {
     defer std.sync.Sink.release(move out)
     while (try queue.recv()) is .Ok(job) {
         let item: Update = match job {
-            .PollWsl => .Linux(host.wsl_sources(wsl))
+            .PollWsl(requested) => .Linux { sources: host.wsl_sources(wsl), requested }
             .EndTask { distro, pid, stamp } => .Ended(host.end_wsl(wsl, distro, pid, stamp))
             .Containers => .Docker(host.containers(docker))
             .Control { id, action } => {
@@ -43,18 +66,36 @@ priv fn notify(mut s: Screen, msg: str) needs { Win } {
     s.expires = Win.clock() + 5500
 }
 
-priv fn pump(mut s: Screen, updates: std.sync.Channel<Update>, hwnd: u64) -> bool needs { Win } {
+priv fn pump(mut s: Screen, hwnd: u64, updates: std.sync.Channel<Update>) -> bool needs { Win } {
     let changed = false
     while updates.try_recv() is .Ok(update) {
         changed = true
         match update {
-            .Linux(rows) => {
+            .Windows { source, perf, requested } => {
+                s.win_busy = false
+                if !s.paused && requested == s.last_win {
+                    s.sources[0] = move source
+                    s.perf = perf
+                    refresh(mut s)
+                    capture_trends(mut s,0)
+                    prune(mut s)
+                    record(mut s)
+                    if s.picked is .Some(k) && !k.linux { sample_pick(mut s) }
+                    check_memory(mut s,hwnd)
+                }
+            }
+            .Linux { sources: rows, requested } => {
                 s.wsl_busy = false
-                s.waiting = false
-                if s.prefs.wsl && !s.paused {
+                if s.prefs.wsl && !s.paused && requested == s.last_linux {
+                    s.waiting = false
                     s.sources.truncate(1)
                     for source in move rows { s.sources.push(move source) }
+                    discard_inactive(mut s)
+                    record_guest(mut s,Win.clock())
+                    for i in 1..s.sources.len() { capture_trends(mut s,i) }
+                    prune(mut s)
                     refresh(mut s)
+                    if s.picked is .Some(k) && k.linux { sample_pick(mut s) }
                 }
             }
             .Ended(result) => {
@@ -69,8 +110,9 @@ priv fn pump(mut s: Screen, updates: std.sync.Channel<Update>, hwnd: u64) -> boo
             .Controlled { action, output } => {
                 s.controlling = false
                 if action == "logs" {
-                    let logs = if output == "" { "No output" } else { output }
-                    let _ = Win.alert(hwnd, wide(logs).view_of(), wide("Doppler  /  Container logs").view_of(), 0)
+                    s.logs = output.lines()
+                    s.log_at = 0
+                    if s.page == 3 { s.menu = 5 }
                 } else {
                     notify(mut s, if output == "" { "Container updated" } else { output })
                     s.last_docker = 0

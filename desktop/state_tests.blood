@@ -23,6 +23,14 @@ test "Selection distinguishes identical process identifiers by environment and s
     assert s.picked is .None
 }
 
+test "Preferences created by 0.1 keep the WSL opt-out and use the new layout defaults" {
+    let p = read_preferences("{\"interval\":1000,\"top\":true,\"tray\":true,\"wsl\":false,\"alerts\":true}")
+    assert !p.wsl && p.interval == 1000 && p.top && p.tray && p.alerts
+    assert p.summary && !p.compact
+    let newer = read_preferences(std.json.encode(Preferences { interval: 42, compact: true, summary: false }))
+    assert newer.interval == 2000 && newer.compact && !newer.summary
+}
+
 test "Selection survives a new sort order and clears after a distribution exits" {
     let s = test_screen()
     s.picked = .Some(pick(s,s.items[2]))
@@ -83,4 +91,42 @@ test "A failing guest does not hide another distribution's memory" {
     assert guest_index(s) == 2
     s.sources[2].total = 0
     assert guest_index(s) == 0
+}
+
+test "WSL counts only completed guest polls, including transitions between distributions" {
+    let s = test_screen()
+    record_guest(mut s,950)
+    for k in 1u64..8 { s.last_win = 1000*k; record(mut s) }
+    record_guest(mut s,7250)
+    assert s.elapsed[0].len() == 7 && s.elapsed[2].len() == 2
+    assert s.elapsed[2][1]-s.elapsed[2][0] == 6300
+    s.sources[1].error = "unavailable"
+    record_guest(mut s,9001)
+    assert s.guest_name == "Debian" && s.history[2].len() == 1
+    s.sources.truncate(1)
+    record_guest(mut s,11000)
+    assert s.elapsed[2].is_empty() && s.history[2].is_empty()
+}
+
+test "Per-process history follows a distribution through reorder, eviction and PID reuse" {
+    let s = test_screen()
+    let it = model.Item { source: 1, index: 0 }
+    for i in 0u64..31 {
+        s.sources[1].rows[0].cpu = i.to_f64()
+        s.sources[1].rows[0].memory = i*5
+        capture_trends(mut s,1)
+    }
+    assert trend_values(s,it,true).len() == 24
+    assert trend_values(s,it,true)[0] == 7.0
+    assert trend_values(s,it,false)[23] == 150.0
+    s.sources[1].name = "Fedora"
+    assert trend_values(s,it,true).is_empty()
+    s.sources[2].name = "Ubuntu"
+    assert trend_values(s,model.Item { source: 2, index: 0 },true).len() == 24
+    s.sources[2].rows[0].stamp += 1
+    capture_trends(mut s,2)
+    assert trend_values(s,model.Item { source: 2, index: 0 },true).len() == 1
+    s.sources.truncate(1)
+    discard_inactive(mut s)
+    assert s.trends.is_empty()
 }

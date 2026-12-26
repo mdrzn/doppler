@@ -70,3 +70,74 @@ test "Only the versioned Claude install directory identifies numeric process nam
     assert program_name("2.1.0", "/tmp/versions/2.1.0") == "2.1.0"
     assert program_name("2.1.0", "") == "2.1.0"
 }
+
+test "proc io uses logical bytes and requires a complete counter pair" {
+    let line = "read_bytes: 4096\nwchar: 89\nwrite_bytes: 1048576\nrchar:\t71\nsyscr: 12\n"
+    let .Some(rec) = parse_io(line, 123) else { assert false; return }
+    assert rec.read == 71 && rec.written == 89 && rec.at_ns == 123
+    assert parse_io("", 1) is .None
+    assert parse_io("rchar: 4\nwrite_bytes: 8\n", 1) is .None
+    assert parse_io("rchar: 0\nwchar: -1\n", 1) is .None
+    assert parse_io("rchar: 18446744073709551616\nwchar: 0\n", 1) is .None
+    assert parse_io("rchar: 1\nwchar: 2\nrchar: 3\n", 1) is .None
+}
+
+priv fn with_io(stamp: u64, ns: u64, read: u64, written: u64) -> Sample {
+    Sample { stamp, ticks: 0, io: .Some(Transfer { at_ns: ns, read, written }) }
+}
+
+priv fn unavailable(a: Sample, b: Sample) -> bool {
+    let (input, output) = process_io(a,b)
+    input == -1.0 && output == -1.0
+}
+
+test "transfer rates use each actual interval and retain small deltas above 2^53" {
+    let large = std.u64.MAX-1
+    let a = with_io(33, 100, large, 50)
+    let b = with_io(33, 250_000_100, large+1, 200)
+    let (input, output) = process_io(a,b)
+    assert input == 4.0 && output == 600.0
+    let (r, w) = process_io(a,with_io(33, 101, large, 50))
+    assert r == 0.0 && w == 0.0
+}
+
+test "PID replacement, unavailable samples, resets and clock anomalies have no rate" {
+    let a = with_io(33, 10, 5, 6)
+    let missing = Sample { stamp: 33, ticks: 0 }
+    assert unavailable(a, missing)
+    assert unavailable(missing, a)
+    assert unavailable(a, with_io(34, 20, 9, 8))
+    assert unavailable(a, with_io(33, 20, 4, 8))
+    assert unavailable(a, with_io(33, 20, 6, 5))
+    assert unavailable(a, with_io(33, 10, 6, 7))
+    assert unavailable(a, with_io(33, 9, 6, 7))
+    assert unavailable(with_io(0, 10, 5, 6), with_io(0, 11, 6, 7))
+}
+
+test "bounded proc reads ignore oversized files and skip a process that exited" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/proc/self")?
+        std.sys.Fs.make_dir_all("/proc/921")?
+        let line = "921 (build) S 11 1 1 0 -1 0 0 0 0 0 17 9 44 55 20 0 6 0 81001 10000 70 0"
+        std.sys.write_text("/proc/921/stat", line)?
+        std.sys.write_text("/proc/921/io", "rchar: 30\nwchar: 40\n")?
+        let without = baseline(55)?
+        assert without.lookup(921) is .Some(s) && s.io is .None
+        std.sys.write_text("/proc/self/io", "")?
+        let old = baseline(55)?
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        std.sys.write_text("/proc/921/io", "rchar: 40\nwchar: 90\n")?
+        let entries = scan(55, old)?
+        assert entries.len() == 1
+        let .Some(prev) = old.lookup(921) else { assert false; return }
+        let (r, w) = process_io(prev, entries[0].sample)
+        assert r == 40.0 && w == 200.0
+        let padding = "x".repeat(1024)
+        std.sys.write_text("/proc/921/io", "rchar: 9\nwchar: 9\n$padding")?
+        assert read_io(921) is .None
+        std.sys.Fs.remove("/proc/921/io")?
+        assert read_io(921) is .None
+        std.sys.Fs.remove("/proc/921/stat")?
+        assert scan(55, old)?.is_empty()
+    }
+}

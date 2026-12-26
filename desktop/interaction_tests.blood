@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+test "Changing process view preserves the originating application scope" {
+    let s = test_screen()
+    s.grouped = true
+    filter(mut s,2,"")
+    refresh(mut s)
+    assert s.apps.len() == 2
+    assert group_key(mut s,40,630)
+    assert group_key(mut s,40,630)
+    assert s.group_focus == 2
+    assert group_key(mut s,13,630)
+    assert s.items.len() == 1 && s.query.exact && s.group_back && !s.grouped
+    back_to_groups(mut s)
+    assert s.grouped && s.apps.len() == 2 && s.query.scope == 2 && s.query.origin == ""
+    s.grouped = false
+    s.host_width = 3000
+    s.wide = true
+    refresh(mut s)
+    use_group(mut s,0)
+    assert s.apps.len() == 2 && s.items.len() == 1
+    let selected_origin = s.query.origin.clone()
+    use_group(mut s,1)
+    assert s.apps.len() == 2 && s.items.len() == 1 && s.query.origin != selected_origin
+    back_to_groups(mut s)
+    assert !s.grouped && s.query.origin == "" && s.items.len() == 2
+    use_group(mut s,0)
+    reset_text(mut s)
+    refresh(mut s)
+    assert s.query.scope == 2 && s.items.len() == 2 && s.apps.len() == 2
+}
+
+test "Collapse and pin follow the specific task and searches can reveal hidden children" {
+    let s = test_screen()
+    s.sources[1].rows.push(model.Row { name: "child", pid: 18, ppid: 7, stamp: 63 })
+    s.sources[1].rows.push(model.Row { name: "grandchild", pid: 19, ppid: 18, stamp: 79 })
+    s.query.tree = true
+    filter(mut s,2,"Ubuntu")
+    let key = pick(s,s.items[0])
+    s.pinned.push(move key)
+    assert s.items.len() == 3 && s.items[2].depth == 2
+    collapse(mut s,0)
+    assert s.items.len() == 1 && has_children(s,0)
+    replace_text(mut s,"grandchild")
+    assert s.items.len() == 1 && s.items[0].index == 2
+    reset_text(mut s)
+    refresh(mut s)
+    assert s.items.len() == 1
+    s.sources[1].rows[0].stamp = 130
+    prune(mut s)
+    refresh(mut s)
+    assert s.pinned.is_empty() && s.folds.is_empty() && s.items.len() == 3
+    assert parent_item(s,model.Item { source: 1, index: 1 }) is .None
+}
+
+test "Search selection replaces whole Unicode characters and clamps pasted text" {
+    let s = test_screen()
+    focus_query(mut s)
+    replace_text(mut s,"a🌐bc")
+    point_cursor(mut s,1,false)
+    move_cursor(mut s,39,true)
+    assert s.anchor == 1 && s.edit_at == 5
+    replace_text(mut s,"è")
+    assert s.query.text == "aèbc"
+    move_cursor(mut s,37,false)
+    erase_text(mut s,false)
+    assert s.query.text == "abc"
+    point_cursor(mut s,3,false)
+    for _ in 0u64..50 { replace_text(mut s,"🌐") }
+    assert s.query.text.len() == 179
+    erase_text(mut s,true)
+    assert s.query.text.len() == 175
+    let hits: Vec<Hit> = []
+    target(mut hits,CARET,50,5,8,35)
+    target(mut hits,CARET+4,58,5,12,35)
+    assert caret_at(hits,3) is .Some(0)
+    assert caret_at(hits,200) is .Some(4)
+}
+
+test "Both scrollbars map to their own list and retain independent positions" {
+    let s = test_screen()
+    for i in 1u64..120 { s.sources[0].rows.push(model.Row { name: "p$i", pid: i+200 }) }
+    s.host_width = 3200
+    s.wide = true
+    refresh(mut s)
+    drag(mut s,9999,700)
+    let off = s.offset
+    assert off > 0 && off == scroll_limit(s,700)
+    s.drag_apps = true
+    drag(mut s,9999,700)
+    assert s.group_offset == offset_limit(s.apps.len(),group_capacity(s,700,false))
+    drag(mut s,0,700)
+    assert s.group_offset == 0 && s.offset == off
+}
+
+test "Filtering by a parent stays within its PID namespace" {
+    let s = test_screen()
+    for j in 0..s.sources.len() {
+        s.sources[j].rows.push(model.Row { name: "child", pid: 28, ppid: 7, stamp: 85, memory: 680000000, cpu: 3.2 })
+    }
+    let parent = model.Item { source: 2, index: 0 }
+    assert child_count(s,parent) == 1
+    show_children(mut s,parent)
+    assert s.query.text == "ppid:7" && s.query.origin == "Debian" && s.items.len() == 1
+    assert s.items[0].source == 2 && s.items[0].index == 1
+    apply_preset(mut s,0)
+    apply_preset(mut s,1)
+    assert s.query.text == "ppid:7 mem>500mb cpu>1%" && s.items.len() == 1
+    apply_preset(mut s,2)
+    assert s.items.is_empty()
+    s.sources[2].rows[1].io_read = 2500000.0
+    s.sources[2].rows[1].io_write = 0.0
+    refresh(mut s)
+    assert s.items.len() == 1
+    toggle_page(mut s,0)
+    apply_preset(mut s,3)
+    apply_preset(mut s,0)
+    assert s.items.len() == 2
+    assert s.query.text == "os:wsl mem>500mb"
+}
+
+test "Process widths keep numbers readable in the inspector and snapped layouts" {
+    for w in 428i32..2200 {
+        for agents in [false,true] {
+            let b = columns(80,w,agents)
+            assert b.parent-b.x > 150
+            assert b.src >= b.parent && b.pid-b.src >= 50 && b.cpu >= b.pid
+            assert b.ram-b.cpu >= 68 && b.io-b.ram >= 97 && b.extra >= b.io && b.end >= b.extra
+        }
+    }
+}
+
+test "Tab skips actions behind a dialog and never confirms a termination" {
+    let s = test_screen()
+    let hits: Vec<Hit> = []
+    target(mut hits,30,40,125,133,30)
+    target(mut hits,39,0,BAR,1200,800)
+    target(mut hits,39,320,250,450,280)
+    target(mut hits,39,420,430,92,32)
+    target(mut hits,59,540,430,134,32)
+    s.menu = 4
+    move_focus(mut s,hits,false)
+    assert s.keyboard == 39
+    move_focus(mut s,hits,true)
+    assert s.keyboard == 39 && keyboard_targets(hits,s.menu).len() == 1
+}
+
+test "Drafting clipboard text preserves Unicode, ignores multi-line suffixes and rejects invalid data" {
+    assert clip_encode("a\nb")[1] == 13 && clip_encode("a\nb")[2] == 10
+    assert clip_query(clip_encode("café🌐\r\nignored")) == "café🌐"
+    assert clip_query(clip_encode("node\u{202e}.exe")) == "node.exe"
+    assert clip_query([0xd800u16,0u16]) == ""
+    assert clip_query([65u16,66u16]) == ""
+}
+
+@target(os: "windows")
+test "A private CF_UNICODETEXT allocation round trips without opening the clipboard" {
+    provide { ClipboardApi } {
+        let handle = clip_allocate(clip_encode("Caffè 🌐"))
+        assert handle != 0
+        defer { let _ = ClipboardApi.free(handle) }
+        assert clip_read(handle) == "Caffè 🌐"
+    }
+}
+
+@target(os: "windows")
+test "An interrupted worker never overwrites a pause or the next explicit refresh" {
+    provide { Win, std.sys.Threads.Live } {
+        let s = test_screen()
+        let updates = std.sync.Channel.new<Update>(4)
+        defer std.sync.Channel.release(move updates)
+        let out = updates.sink()
+        defer std.sync.Sink.release(move out)
+        s.win_busy = true
+        s.wsl_busy = true
+        s.last_win = 90
+        s.last_linux = 90
+        s.paused = true
+        for at in [90u64, 105] {
+            let host_update = Update.Windows { source: model.Source { name: "Windows", cpu: 8.0 }, perf: model.Perf {}, requested: at }
+            assert out.try_send(move host_update) is .Ok(_)
+            assert out.try_send(Update.Linux { sources: [], requested: at }) is .Ok(_)
+            assert pump(mut s,0,updates)
+            assert !s.win_busy && !s.wsl_busy
+            assert s.sources.len() == 3 && s.sources[0].cpu == 0.0 && s.history.is_empty()
+            reset_poll(mut s)
+        }
+        s.last_win = 128
+        let valid = Update.Windows { source: model.Source { name: "Windows", cpu: 14.0 }, perf: model.Perf {}, requested: 128 }
+        assert out.try_send(move valid) is .Ok(_)
+        assert pump(mut s,0,updates)
+        assert s.sources[0].cpu == 14.0 && s.elapsed[0][0] == 128
+    }
+}

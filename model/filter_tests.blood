@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+priv fn search_rows() -> Vec<Source> {
+    [
+        Source { name: "Windows", rows: [
+            Row { pid: 42, ppid: 21, name: "Chrome Beta.exe", cpu: 1.5, memory: 536870912,
+                io_read: 786432.0, io_write: 262144.0 },
+            Row { pid: 142, ppid: 42, name: "CHROME helper.exe", cpu: 0.25, memory: 1073741824,
+                io_read: 2097152.0, io_write: 0.0 },
+            Row { pid: 21, name: "Service", state: "Restricted" },
+            Row { pid: 9, name: "PID:42", memory: 1024, io_read: 0.0, io_write: 0.0 }
+        ] },
+        Source { name: "Ubuntu", rows: [
+            Row { pid: 42, ppid: 21, name: "node", project: "Chrome Tools", cpu: 2.0, memory: 524288000,
+                io_read: 1.0 },
+            Row { pid: 21, name: "codex", project: "SDK", cpu: 0.0, memory: 2048,
+                io_read: 1024.0, io_write: 2048.0 }
+        ] },
+        Source { name: "Debian", rows: [
+            Row { pid: 7, name: "node", project: "Mixed  Case", io_read: 1.0, io_write: 0.0 }
+        ] }
+    ]
+}
+
+test "A phrase and all typed filters must match the same row" {
+    let rows = search_rows()
+    assert valid_search("mem>500mb")
+    assert visible(rows, Query { text: "mem>500mb" }).len() == 2
+    let chrome = visible(rows, Query { text: "chrome mem>500mb cpu>1" })
+    assert chrome.len() == 1 && chrome[0].source == 0 && chrome[0].index == 0
+    let mixed = visible(rows, Query { text: "  MeM>=500	Chrome Beta  cpu<=1.5%  " })
+    assert mixed.len() == 1 && mixed[0].index == 0
+    assert visible(rows, Query { text: "chrome mem>=500 beta" }).len() == 1
+    assert valid_search("mem>500 mem<500")
+    assert visible(rows, Query { text: "mem>500 mem<500" }).is_empty()
+    assert visible(rows, Query { text: "mem>=500 mem<1GiB" }).len() == 2
+    assert visible(rows, Query { text: "mem>=1GB cpu>=.25%" }).len() == 1
+    assert visible(rows, Query { text: "mem>1kB mem<=2KiB" }).len() == 1
+    assert visible(rows, Query { text: "CPU>1.5" }).len() == 1
+}
+
+test "PID fields are exact and preserve the source, scope and agent restrictions" {
+    let rows = search_rows()
+    assert visible(rows, Query { text: "42" }).len() == 4
+    assert visible(rows, Query { text: "PiD:42 ppid:021" }).len() == 2
+    assert visible(rows, Query { text: "pid:42 os:windows", scope: 2 }).is_empty()
+    assert visible(rows, Query { text: "os:WSL" }).len() == 3
+    assert visible(rows, Query { text: "os:WSL os:Windows" }).is_empty()
+    assert visible(rows, Query { text: "os:WSL node", origin: "Debian" }).len() == 1
+    assert visible(rows, Query { text: "os:wsl BuNTu" }).len() == 2
+    let nodes = visible(rows, Query { text: "ppid:21", agents: true, tree: true })
+    assert nodes.len() == 1 && nodes[0].source == 1 && nodes[0].depth == 0
+    assert visible(rows, Query { text: "project:ChroMe" }).len() == 1
+    assert visible(rows, Query { text: "project:node" }).is_empty()
+    assert visible(rows, Query { text: "project:tools pid:42 os:wsl" }).len() == 1
+}
+
+test "Plain phrases keep spaces and exact app drilldown bypasses filter parsing" {
+    let rows = search_rows()
+    assert valid_search("") && valid_search("mixed  case") && valid_search("BIN:éditeur")
+    assert visible(rows, Query { text: " mixed  cASe " }).len() == 1
+    assert visible(rows, Query { text: "os:wsl mixed  case pid:7" }).len() == 1
+    assert visible(rows, Query { text: "Mixed Case" }).is_empty()
+    assert visible(rows, Query { text: "chrome helper" }).len() == 1
+    let win = visible(rows, Query { text: "pid:42", exact: true })
+    assert win.len() == 1 && win[0].index == 3
+    let special: Vec<Source> = [
+        Source { name: "Windows" },
+        Source { name: "Arch", rows: [
+            Row { pid: 7, name: "mem>1" }, Row { pid: 8, name: "Mem>1" },
+            Row { pid: 9, name: "bin:éditeur" }
+        ] }
+    ]
+    let group = visible(special, Query { text: "mem>1", exact: true, origin: "Arch" })
+    assert group.len() == 1 && group[0].index == 0
+    assert visible(special, Query { text: "BIN:éditeur" }).len() == 1
+}
+
+test "I/O sorting and filters use the same sum and separate missing counters from zero" {
+    let rows = search_rows()
+    assert io_total(rows[0].rows[0]) == 1048576.0
+    assert io_total(rows[1].rows[0]) == -1.0 && io_total(rows[0].rows[3]) == 0.0
+    assert visible(rows, Query { text: "io>1mb" }).len() == 1
+    assert visible(rows, Query { text: "io>=1" }).len() == 2
+    assert visible(rows, Query { text: "io<=1MiB" }).len() == 4
+    assert visible(rows, Query { text: "io>2KiB io<.5mb" }).len() == 1
+    assert visible(rows, Query { text: "io<=0" }).len() == 1
+    assert visible(rows, Query { text: "mem<1kb" }).is_empty()
+    assert visible(rows, Query { text: "cpu<1 os:windows" }).len() == 2
+    let down = visible(rows, Query { order: 8 })
+    assert down[0].index == 1 && down[1].index == 0 && down[4].index == 3
+    assert down[5].source == 0 && down[6].source == 1
+    let up = visible(rows, Query { order: 8, reverse: false })
+    assert up[0].source == 0 && up[0].index == 2 && up[1].source == 1
+    assert up[2].index == 3 && up[6].index == 1
+}
+
+test "Malformed filter values never broaden a query or panic on non-ASCII input" {
+    let rows = search_rows()
+    for bad in ["pid:", "pid:+42", "ppid:-1", "pid:18446744073709551616", "pid:🐈",
+        "project:", "os:", "os:linux", "cpu>", "cpu<=", "cpu<NaN", "cpu<Infinity",
+        "cpu>2.3.4", "cpu<1gb", "cpu<>1", "io>=", "io<💻", "io<2%", "mem>.",
+        "mem>10TB", "mem<1e6", "mem<4,25", "mem>=-1", "mem>==0", "chrome cpu>"] {
+        assert !valid_search(bad)
+        assert visible(rows, Query { text: bad.clone() }).is_empty()
+    }
+}
+
+test "Invalid or incomplete samples fail both sides of numeric comparisons" {
+    let rows: Vec<Source> = [Source { name: "Windows", rows: [
+        Row { pid: 1, name: "A", cpu: std.f64.NAN, io_read: std.f64.NAN, io_write: 1.0 },
+        Row { pid: 2, name: "B", cpu: std.f64.INFINITY, io_read: std.f64.MAX, io_write: std.f64.MAX },
+        Row { pid: 3, name: "C", cpu: -1.0, io_write: 1.0 }
+    ] }]
+    for query in ["cpu>0", "cpu<=100", "io>0", "io<1", "mem<1"] {
+        assert visible(rows, Query { text: query.clone() }).is_empty()
+    }
+}

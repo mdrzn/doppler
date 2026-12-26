@@ -36,6 +36,17 @@ priv struct ProcessMemory {
     priv quotas_and_paging: [u64; 6] = [0u64; 6]
 }
 
+// IO_COUNTERS contains three operation counts followed by transfer sizes.
+// These include cached and non-disk I/O.
+@repr(C)
+@derive(Copy)
+priv struct ProcessIo {
+    priv operations: [u64; 3] = [0u64; 3]
+    priv read: u64 = 0
+    priv written: u64 = 0
+    priv other: u64 = 0
+}
+
 // The runtime's declaration of TerminateProcess uses a pointer handle.
 @derive(Copy)
 @repr(transparent)
@@ -54,6 +65,9 @@ pub shareable extern service Win {
     priv fn system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
     priv fn now(mut time: u64) = "GetSystemTimeAsFileTime"
     priv fn memory(handle: u64, mut info: ProcessMemory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    priv fn io(handle: u64, mut info: ProcessIo) -> i32 = "GetProcessIoCounters"
+    priv fn counter(mut ticks: u64) -> i32 = "QueryPerformanceCounter"
+    priv fn frequency(mut ticks_per_second: u64) -> i32 = "QueryPerformanceFrequency"
     priv fn system_memory(mut info: MemoryStatus) -> i32 = "GlobalMemoryStatusEx"
     priv fn critical(handle: u64, mut critical: i32) -> i32 = "IsProcessCritical"
     priv fn info(handle: u64, kind: u32, mut value: u32, size: u32) -> i32 = "GetProcessInformation"
@@ -78,6 +92,9 @@ pub struct WinReading {
     priv stamp: u64
     priv ticks: u64
     priv eligible: bool
+    priv io_at: u64 = 0
+    priv read: u64 = 0
+    priv written: u64 = 0
 }
 
 /// Keep one prior reading per PID. No process or token handles survive a sample.
@@ -97,6 +114,18 @@ priv fn cpu_share(last: Option<WinReading>, stamp: u64, ticks: u64, elapsed: u64
         return share(ticks - r.ticks, elapsed)
     }
     0.0
+}
+
+// The performance counter measures elapsed time independently of CPU count
+// and clock adjustments. A zero timestamp marks a failed I/O sample.
+priv fn process_io(last: Option<WinReading>, now: WinReading, frequency: u64) -> (f64, f64) {
+    let missing: (f64, f64) = (-1.0, -1.0)
+    let .Some(prev) = last else { return missing }
+    if now.stamp == 0 || prev.stamp != now.stamp || frequency == 0 ||
+        prev.io_at == 0 || now.io_at <= prev.io_at ||
+        now.read < prev.read || now.written < prev.written { return missing }
+    let per_second = frequency.to_f64() / (now.io_at - prev.io_at).to_f64()
+    ((now.read - prev.read).to_f64() * per_second, (now.written - prev.written).to_f64() * per_second)
 }
 
 // Compare logon sessions, not account names. Reject service session 0,
@@ -132,7 +161,7 @@ priv fn permitted(handle: u64, logon: u64) -> bool needs { Win } {
         interactive_logon(handle) == logon
 }
 
-priv fn inspect(mut row: model.Row, last: Option<WinReading>, elapsed: u64, cutoff: u64, logon: u64) -> Option<WinReading> needs { Win } {
+priv fn inspect(mut row: model.Row, last: Option<WinReading>, elapsed: u64, cutoff: u64, logon: u64, frequency: u64) -> Option<WinReading> needs { Win } {
     let handle = Win.open(QUERY, 0, row.pid.to_u32())
     if handle == 0 { return .None }
     defer { let _ = Win.close(handle) }
@@ -147,7 +176,18 @@ priv fn inspect(mut row: model.Row, last: Option<WinReading>, elapsed: u64, cuto
     if row.pid > 4 && row.pid != Win.pid().to_u64() {
         row.can_end = if last is .Some(r) && r.stamp == born { r.eligible } else { permitted(handle, logon) }
     }
-    .Some(WinReading { stamp: born, ticks: kernel + user, eligible: row.can_end })
+    let reading = WinReading { stamp: born, ticks: kernel + user, eligible: row.can_end }
+    let io = ProcessIo {}
+    let at = 0u64
+    if frequency != 0 && Win.io(handle, mut io) != 0 && Win.counter(mut at) != 0 {
+        reading.io_at = at
+        reading.read = io.read
+        reading.written = io.written
+        let (read, written) = process_io(last, reading, frequency)
+        row.io_read = read
+        row.io_write = written
+    }
+    .Some(reading)
 }
 
 priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
@@ -175,6 +215,8 @@ priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
     }
     defer { let _ = Win.close(snapshot) }
     let logon = current_logon()
+    let frequency = 0u64
+    if Win.frequency(mut frequency) == 0 { frequency = 0 }
     let fresh: Map<u64, WinReading> = Map.with_capacity(sampler.previous.len())
     let entry = ProcessEntry {}
     let ok = Win.first(snapshot, mut entry)
@@ -184,7 +226,7 @@ priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
             let name = std.utf16.utf16_to_utf8_lossy(entry.image[0..count])
             let pid = entry.pid.to_u64()
             let row = model.Row { name, pid, ppid: entry.parent.to_u64(), threads: entry.threads.to_u64() }
-            if inspect(mut row, sampler.previous.lookup(pid), elapsed, cutoff, logon) is .Some(reading) {
+            if inspect(mut row, sampler.previous.lookup(pid), elapsed, cutoff, logon, frequency) is .Some(reading) {
                 fresh.insert(pid, reading)
             } else {
                 row.state = "Restricted"

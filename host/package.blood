@@ -6,6 +6,7 @@ Package {
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
             "OpenProcess", "CloseHandle", "GetLastError", "GetCurrentProcessId",
             "GetProcessTimes", "GetSystemTimes", "GetSystemTimeAsFileTime",
+            "GetProcessIoCounters", "QueryPerformanceCounter", "QueryPerformanceFrequency",
             "K32GetProcessMemoryInfo", "GlobalMemoryStatusEx",
             "IsProcessCritical", "GetProcessInformation", "OpenProcessToken",
             "GetTokenInformation", "TerminateProcess",

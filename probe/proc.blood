@@ -8,9 +8,17 @@ priv struct Cpu {
 }
 
 @derive(Copy)
+priv struct Transfer {
+    priv at_ns: u64
+    priv read: u64
+    priv written: u64
+}
+
+@derive(Copy)
 priv struct Sample {
     priv stamp: u64
     priv ticks: u64
+    priv io: Option<Transfer> = .None
 }
 
 priv struct Entry {
@@ -91,8 +99,40 @@ priv fn percent(part: u64, whole: u64) -> f64 {
 }
 
 priv fn process_cpu(before: Sample, after: Sample, elapsed: u64) -> f64 {
-    if before.stamp != after.stamp { return 0.0 }
+    if before.stamp == 0 || before.stamp != after.stamp { return 0.0 }
     percent(delta(before.ticks, after.ticks), elapsed)
+}
+
+// rchar and wchar count bytes transferred via read/write-like calls,
+// including cached data and pipes. read_bytes/write_bytes measure storage.
+priv fn parse_io(raw: str, at_ns: u64) -> Option<Transfer> {
+    let input: Option<u64> = .None
+    let output: Option<u64> = .None
+    for line in std.text.lines_views(raw) {
+        if line.starts_with("rchar:") {
+            if input is .Some(_) { return .None }
+            input = .Some(std.num.parse_u64(line[6..line.len()].trim()) ?? return .None)
+        }
+        if line.starts_with("wchar:") {
+            if output is .Some(_) { return .None }
+            output = .Some(std.num.parse_u64(line[6..line.len()].trim()) ?? return .None)
+        }
+    }
+    let .Some(read) = input else { return .None }
+    let .Some(written) = output else { return .None }
+    .Some(Transfer { at_ns, read, written })
+}
+
+// Keep the pair unavailable if the identity or either counter changed
+// discontinuously. Subtract as integers before converting large counters.
+priv fn process_io(before: Sample, after: Sample) -> (f64, f64) {
+    let missing: (f64, f64) = (-1.0, -1.0)
+    if before.stamp == 0 || before.stamp != after.stamp { return missing }
+    let .Some(a) = before.io else { return missing }
+    let .Some(b) = after.io else { return missing }
+    if b.at_ns <= a.at_ns || b.read < a.read || b.written < a.written { return missing }
+    let per_second = 1_000_000_000.0 / (b.at_ns - a.at_ns).to_f64()
+    ((b.read - a.read).to_f64() * per_second, (b.written - a.written).to_f64() * per_second)
 }
 
 priv fn memory(raw: str) -> Option<(u64, u64)> {

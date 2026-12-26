@@ -11,6 +11,47 @@ test "CPU samples match process birth times and never exceed machine capacity" {
     assert cpu_share(.Some(last), 10, 900, 400) == 100.0
 }
 
+priv fn io_missing(last: Option<WinReading>, now: WinReading, frequency: u64) -> bool {
+    let (read, written) = process_io(last, now, frequency)
+    read == -1.0 && written == -1.0
+}
+
+test "Windows I/O uses elapsed counter time and subtracts before converting to floating point" {
+    let first = WinReading { stamp: 10, ticks: 200, eligible: false, io_at: 20, read: std.u64.MAX - 1, written: 100 }
+    let next = first
+    next.io_at += 5
+    next.read += 1
+    next.written += 50
+    let (read, written) = process_io(.Some(first), next, 10)
+    assert read == 2.0 && written == 100.0
+    let idle = next
+    idle.io_at += 1
+    let (r, w) = process_io(.Some(next), idle, 10)
+    assert r == 0.0 && w == 0.0
+}
+
+test "Windows I/O rejects missing samples, PID reuse, counter resets and invalid elapsed time" {
+    let first = WinReading { stamp: 10, ticks: 0, eligible: false, io_at: 100, read: 10, written: 20 }
+    let next = first
+    next.io_at = 110
+    assert io_missing(.None, next, 10)
+    assert io_missing(.Some(first), next, 0)
+    assert io_missing(.Some(first), first, 10)
+    assert io_missing(.Some(next), first, 10)
+    let invalid = first
+    invalid.io_at = 0
+    assert io_missing(.Some(invalid), next, 10)
+    assert io_missing(.Some(first), invalid, 10)
+    next.stamp += 1
+    assert io_missing(.Some(first), next, 10)
+    next.stamp = first.stamp
+    next.read -= 1
+    assert io_missing(.Some(first), next, 10)
+    next.read += 2
+    next.written -= 1
+    assert io_missing(.Some(first), next, 10)
+}
+
 @target(os: "windows")
 test "Windows takes a live snapshot without marking this process as a target" {
     provide { Win } {
@@ -23,6 +64,7 @@ test "Windows takes a live snapshot without marking this process as a target" {
         let stamp = 0u64
         for row in first.rows {
             assert row.cpu == 0.0
+            assert row.io_read == -1.0 && row.io_write == -1.0
             if row.can_end { assert row.pid > 4 && row.stamp != 0 }
             if row.pid == own {
                 assert !row.can_end
@@ -35,7 +77,7 @@ test "Windows takes a live snapshot without marking this process as a target" {
         let next = windows(mut sampler)
         assert next.error.is_empty()
         assert next.cpu >= 0.0 && next.cpu <= 100.0
-        assert next.rows.any { r => r.pid == own && r.stamp == stamp }
+        assert next.rows.any { r => r.pid == own && r.stamp == stamp && r.io_read >= 0.0 && r.io_write >= 0.0 }
         for row in next.rows { assert row.cpu >= 0.0 && row.cpu <= 100.0 }
     }
 }

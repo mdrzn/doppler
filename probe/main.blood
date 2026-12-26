@@ -48,16 +48,52 @@ priv fn project(cwd: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } 
     result
 }
 
-priv fn scan() -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
+priv fn process_ids(self_pid: u64) -> Vec<u64> needs { std.sys.Fs } fails { Problem } {
     let .Ok(list) = try std.sys.Fs.list("/proc") else {
         fail Problem { why: "Cannot list Linux processes in /proc" }
     }
-    let entries = Vec.with_capacity<Entry>(list.len())
+    let ids = Vec.with_capacity<u64>(list.len())
     for item in list {
         let pid = std.num.parse_u64(item.name) ?? continue
-        // An exit or denied read between listing and opening is routine.
+        if pid != self_pid { ids.push(pid) }
+    }
+    ids
+}
+
+priv fn read_io(pid: u64) -> Option<Transfer> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("/proc/$pid/io", 1024) ?? return .None
+    let now = std.sys.Clock.now()
+    let raw = std.text.from_utf8_slice(bytes.view_of()) ?? return .None
+    parse_io(raw, now)
+}
+
+// Read stat before the first I/O sample and after the second. Both I/O
+// readings must fall between matching PID and start tick observations.
+priv fn baseline(self_pid: u64) -> Map<u64, Sample> needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let old: Map<u64, Sample> = Map.new()
+    // Some WSL kernels omit process accounting entirely.
+    let has_io = std.sys.Fs.exists("/proc/self/io") ?? false
+    for pid in process_ids(self_pid)? {
         let .Some(stat) = parse_stat(read("/proc/$pid/stat")) else { continue }
-        if stat.pid == pid { entries.push(stat) }
+        if stat.pid != pid { continue }
+        let sample = stat.sample
+        if has_io && sample.stamp != 0 { sample.io = read_io(pid) }
+        old.insert(pid, sample)
+    }
+    old
+}
+
+priv fn scan(self_pid: u64, old: Map<u64, Sample>) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let ids = process_ids(self_pid)?
+    let entries = Vec.with_capacity<Entry>(ids.len())
+    for pid in ids {
+        // Avoid another open for new processes and inaccessible counters.
+        let io: Option<Transfer> = .None
+        if old.lookup(pid) is .Some(prev) && prev.io is .Some(_) { io = read_io(pid) }
+        let .Some(stat) = parse_stat(read("/proc/$pid/stat")) else { continue }
+        if stat.pid != pid { continue }
+        stat.sample.io = io
+        entries.push(stat)
     }
     entries
 }
@@ -103,11 +139,10 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fa
     let page_size = Linux.page_size()
     if page_size <= 0 { fail Problem { why: "Invalid Linux page size" } }
     let before = system_cpu()?
-    let old: Map<u64, Sample> = Map.new()
-    for entry in scan()? { old.insert(entry.pid, entry.sample) }
+    let old = baseline(self_pid)?
     std.sys.Clock.sleep(std.time.millis(150))
     let after = system_cpu()?
-    let entries = scan()?
+    let entries = scan(self_pid, old)?
     let .Some((total, available)) = memory(read("/proc/meminfo")) else {
         fail Problem { why: "Cannot read Linux memory counters in /proc/meminfo" }
     }
@@ -116,13 +151,11 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fa
     let projects: Map<str, str> = Map.new()
     let rows = Vec.with_capacity<model.Row>(entries.len())
     for e in entries {
-        if e.pid == self_pid { continue }
         let pid = e.pid
         let stamp = e.sample.stamp
-        let cpu = match old.lookup(pid) {
-            .Some(prev) => process_cpu(prev, e.sample, elapsed),
-            .None => 0.0,
-        }
+        let prev = old.lookup(pid) ?? Sample { stamp: 0, ticks: 0 }
+        let cpu = process_cpu(prev, e.sample, elapsed)
+        let (io_read, io_write) = process_io(prev, e.sample)
         let can_end = eligible(pid, self_pid, stamp, e.state) && same_user(uid, pid)
         let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? ""
         let repo = project(cwd, mut projects)
@@ -130,7 +163,7 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fa
         let exe = if e.name.contains(".") { std.sys.Fs.read_link("/proc/$pid/exe") ?? "" } else { "" }
         rows.push(model.Row {
             name: program_name(e.name, exe), pid, ppid: e.ppid, stamp, cpu, memory: rss,
-            project: repo, threads: e.threads, state: e.state.clone(), can_end,
+            io_read, io_write, project: repo, threads: e.threads, state: e.state.clone(), can_end,
         })
     }
     model.Source { name: "Linux", rows, cpu: percent(busy, elapsed), total, available }
