@@ -1,0 +1,4 @@
+Workspace {
+    members: ["model", "probe", "host", "desktop"]
+    toolchain: "0.0.24"
+}

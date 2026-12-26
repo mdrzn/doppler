@@ -1,0 +1,77 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+priv fn fixture() -> Vec<Source> {
+    [
+        Source { name: "Windows", rows: [
+            Row { pid: 70, name: "APP.exe", memory: 100, cpu: 9.0, threads: 2 },
+            Row { pid: 20, ppid: 70, name: "child.exe", memory: 200, cpu: 5.0, threads: 6 },
+            Row { pid: 4, name: "System", threads: 55 }
+        ] },
+        Source { name: "Ubuntu", rows: [
+            Row { pid: 20, ppid: 70, name: "node", project: "Benchmark", memory: 700 },
+            Row { pid: 15, ppid: 20, name: "sh", memory: 10 },
+            Row { pid: 70, name: "codex", memory: 150 }
+        ] },
+        Source { name: "Debian", rows: [
+            Row { pid: 20, name: "python", memory: 150 }
+        ] }
+    ]
+}
+
+test "Search by process, project, PID and distribution remains scoped and ignores ASCII case" {
+    let src = fixture()
+    assert visible(src,Query { text: " aPp " }).len() == 1
+    assert visible(src,Query { text: "20" }).len() == 3
+    assert visible(src,Query { text: "20", scope: 1 }).len() == 1
+    assert visible(src,Query { text: "BENCH", scope: 2, tree: true })[0].depth == 0
+    assert visible(src,Query { text: "buNTu", scope: 1 }).len() == 0
+    assert visible(src,Query { text: "buNTu" }).len() == 3
+    assert visible(src,Query { origin: "Debian" }).len() == 1
+}
+
+test "Numeric sorting and deterministic ties across environments" {
+    let src = fixture()
+    let sorted = visible(src,Query {})
+    assert sorted.len() == 7 && sorted[0].source == 1 && sorted[0].index == 0
+    assert sorted[2].source == 1 && sorted[3].source == 2
+    assert visible(src,Query { order: 2 })[0].index == 0
+    assert visible(src,Query { order: 4, reverse: false })[0].index == 2
+    assert visible(src,Query { order: 5 })[0].index == 2
+}
+
+test "Agent view only follows descendants within the same distribution" {
+    let src = fixture()
+    let result = visible(src,Query { agents: true, tree: true })
+    assert result.len() == 3
+    for i in 0u64..3 {
+        assert result[i].source == 1 && result[i].depth == i
+    }
+    assert agent_name("Claude.EXE") && agent_name("opencode")
+    assert !agent_name("codex-windows-sandbox-service.exe") && !agent_name("claude-backup")
+}
+
+test "Trees recover from missing parents and cycles without dropping or duplicating processes" {
+    let src: Vec<Source> = [Source { name: "test", rows: [
+        Row { pid: 1, ppid: 2, name: "claude" },
+        Row { pid: 2, ppid: 1, name: "loop" },
+        Row { pid: 3, ppid: 77, name: "missing" },
+        Row { pid: 4, ppid: 3, name: "child" },
+        Row { pid: 8, ppid: 8, name: "self" }
+    ] }]
+    let flat = visible(src,Query { tree: true })
+    let ids = Set.new<u64>()
+    for it in flat { assert ids.insert(it.index) }
+    assert flat.len() == 5 && flat[1].depth == 1
+    assert visible(src,Query { agents: true, tree: true }).len() == 2
+}
+
+test "A new process reusing a parent PID does not acquire an old child" {
+    let src: Vec<Source> = [Source { name: "test", rows: [
+        Row { pid: 1, name: "claude", stamp: 10 },
+        Row { pid: 2, ppid: 1, name: "orphan", stamp: 9 }
+    ] }]
+    let flat = visible(src,Query { tree: true })
+    assert flat[0].depth == 0 && flat[1].depth == 0
+    assert visible(src,Query { agents: true }).len() == 1
+}

@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+@derive(std.Json, Copy)
+priv struct Preferences {
+    priv interval: u64 = 2000
+    priv top: bool = false
+    priv tray: bool = false
+    priv wsl: bool = true
+    priv alerts: bool = false
+}
+
+priv struct Pick {
+    priv origin: str
+    priv pid: u64
+    priv stamp: u64
+    priv name: str
+    priv linux: bool
+}
+
+priv struct Screen {
+    priv sources: Vec<model.Source> = []
+    priv perf: model.Perf = model.Perf {}
+    priv docker: model.Docker = model.Docker {}
+    priv query: model.Query = model.Query {}
+    priv items: Vec<model.Item> = []
+    priv prefs: Preferences = Preferences {}
+    priv page: u64 = 0
+    priv offset: u64 = 0
+    priv picked: Option<Pick> = .None
+    priv container_id: str = ""
+    priv paused: bool = false
+    priv search: bool = false
+    priv waiting: bool = true
+    priv wsl_busy: bool = false
+    priv docker_busy: bool = false
+    priv docker_loaded: bool = false
+    priv controlling: bool = false
+    priv high: u16 = 0
+    priv dragging: bool = false
+    priv tray_live: bool = false
+    priv hovered: u64 = 0
+    priv last_win: u64 = 0
+    priv last_linux: u64 = 0
+    priv last_docker: u64 = 0
+    priv notice: str = ""
+    priv expires: u64 = 0
+    priv alerted: bool = false
+    priv guest_name: str = ""
+    priv history: Vec<Vec<f64>> = []
+}
+
+priv fn pick(s: Screen, it: model.Item) -> Pick {
+    let source = s.sources[it.source]
+    let row = source.rows[it.index]
+    Pick { origin: source.name.clone(), pid: row.pid, stamp: row.stamp, name: row.name.clone(), linux: it.source != 0 }
+}
+
+priv fn selected(s: Screen, it: model.Item) -> bool {
+    let .Some(key) = s.picked else { return false }
+    let source = s.sources[it.source]
+    let row = source.rows[it.index]
+    key.linux == (it.source != 0) && key.origin == source.name && key.pid == row.pid && key.stamp == row.stamp && key.name == row.name
+}
+
+priv fn selected_row(s: Screen) -> Option<model.Item> {
+    if s.picked is .Some(_) { for it in s.items { if selected(s, it) { return .Some(it) } } }
+    .None
+}
+
+priv fn refresh(mut s: Screen) {
+    s.query.agents = s.page == 2
+    s.items = model.visible(s.sources, s.query)
+    if selected_row(s) is .None { s.picked = .None }
+    if s.offset >= s.items.len() { s.offset = 0 }
+}
+
+priv fn toggle_page(mut s: Screen, page: u64) {
+    s.page = page
+    s.query = model.Query { tree: page == 2 }
+    s.offset = 0
+    s.picked = .None
+    s.search = false
+    s.container_id = ""
+    if page == 3 { s.last_docker = 0 }
+    refresh(mut s)
+}
+
+priv fn num1(n: f64) -> str {
+    let v = (n * 10.0 + 0.5).to_u64()
+    "${v / 10}.${v % 10}"
+}
+
+priv fn mem(n: u64) -> str {
+    if n >= 1073741824 { return "${num1(n.to_f64() / 1073741824.0)} GiB" }
+    if n >= 1048576 { return "${num1(n.to_f64() / 1048576.0)} MiB" }
+    if n == 0 { return "—" }
+    "${n/1024} KiB"
+}
+
+priv fn rate(n: f64) -> str {
+    if n == 0.0 { return "0 B/s" }
+    if n < 1024.0 { return "${n.to_u64()} B/s" }
+    "${mem(n.to_u64())}/s"
+}
+
+priv fn share(src: model.Source) -> f64 {
+    if src.total == 0 || src.available > src.total { return 0.0 }
+    (src.total - src.available).to_f64() * 100.0 / src.total.to_f64()
+}
+
+priv fn used(src: model.Source) -> u64 { if src.total > src.available { src.total - src.available } else { 0u64 } }
+
+// A stopped or incompatible distribution should not hide a working one.
+priv fn guest_index(s: Screen) -> u64 {
+    for k in 1..s.sources.len() {
+        if s.sources[k].total > 0 && s.sources[k].error == "" { return k }
+    }
+    0
+}
+
+// Trim a bounded 60-point series. Keep missing counter samples out of the
+// plot, including startup before the Linux worker has returned.
+priv fn append_point(mut line: Vec<f64>, point: f64) {
+    if line.len() >= 60 { let _ = line.remove(0) ?? 0.0 }
+    line.push(point)
+}
+
+priv fn record(mut s: Screen) {
+    let h = s.perf
+    let gi = guest_index(s)
+    let guest = if gi != 0 { share(s.sources[gi]) } else { 0.0 }
+    let points: Vec<f64> = [s.sources[0].cpu, share(s.sources[0]), guest, std.num.max(0.0, h.gpu),
+        h.disk_read, h.disk_write, h.received, h.sent]
+    if s.history.len() == 0 {
+        for _ in 0u64..8 { s.history.push([]) }
+    }
+    let src = if gi != 0 { s.sources[gi].name.clone() } else { "" }
+    if src != s.guest_name {
+        s.guest_name = move src
+        s.history[2] = []
+    }
+    for i in 0u64..8 {
+        if i == 2 && gi == 0 { continue }
+        if i == 3 && h.gpu < 0.0 { continue }
+        if (i == 4 || i == 5) && !h.disk_ok { continue }
+        if i >= 6 && !h.net_ok { continue }
+        append_point(mut s.history[i],points[i])
+    }
+}
+
+priv fn prefs_path() -> str needs { std.sys.Env } {
+    let path = std.sys.Env.var("LOCALAPPDATA") ?? ""
+    if path == "" { return "" }
+    "$path/Doppler/settings.json"
+}
+
+priv fn settings() -> Preferences needs { std.sys.Env, std.sys.Fs } {
+    let path = prefs_path()
+    if path == "" { return Preferences {} }
+    let .Ok(data) = try std.sys.Fs.read_regular_bounded(path, 8192) else { return Preferences {} }
+    let .Ok(text) = try std.text.from_utf8_slice(data.view_of()) else { return Preferences {} }
+    let .Ok(v) = try std.json.decode<Preferences>(text) else { return Preferences {} }
+    if v.interval != 1000 && v.interval != 2000 && v.interval != 5000 { v.interval = 2000 }
+    v
+}
+
+priv fn save_settings(p: Preferences) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path = prefs_path()
+    if path == "" { return false }
+    try {
+        let root = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        std.sys.Fs.make_dir_all("$root/Doppler")?
+        std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(p)))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

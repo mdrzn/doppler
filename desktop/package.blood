@@ -1,0 +1,31 @@
+Package {
+    name: "desktop"
+    version: "0.1.0"
+    windows: Windows {
+        icon: "doppler.ico"
+        product: "Doppler"
+        description: "Doppler process monitor for Windows and WSL 2"
+        company: "mdrzn"
+        copyright: "Copyright (c) 2026 mdrzn"
+    }
+    caps: [.Env, .Fs, .Stdio, .Process, .Scheduler]
+    entry: "desktop.main"
+    deps: [Dep { name: "model" }, Dep { name: "host", allow_ffi: true }]
+    ffi: Ffi { symbols: [
+            "BitBlt", "CreateCompatibleBitmap", "CreateCompatibleDC", "CreateFontW",
+            "CreatePen", "CreateWindowExW", "DefWindowProcW", "DeleteDC",
+            "DeleteObject", "DestroyWindow", "DispatchMessageW", "DrawTextW",
+            "DwmSetWindowAttribute", "Ellipse", "FillRect", "GetClassLongPtrW",
+            "GetClientRect", "GetDC", "GetDpiForSystem", "GetDpiForWindow",
+            "GetKeyState", "GetMessageW", "GetModuleHandleW", "GetStockObject",
+            "GetSystemMetrics", "GetTickCount64", "IsIconic", "IsWindowVisible",
+            "LineTo", "LoadCursorW", "LoadIconW", "MessageBoxW",
+            "MoveToEx", "PostMessageW", "PostQuitMessage", "RegisterClassW",
+            "ReleaseCapture", "ReleaseDC", "RoundRect", "SelectObject",
+            "SetBkMode", "SetCapture", "SetDCBrushColor", "SetForegroundWindow",
+            "SetProcessDpiAwarenessContext", "SetTextColor", "SetTimer", "SetWindowPos",
+            "Shell_NotifyIconW", "ShowWindow", "Sleep", "TranslateMessage",
+            "ValidateRect", "doppler_proc", "lstrcpynW"
+        ]
+        windows: Link { libs: ["user32", "gdi32", "dwmapi", "shell32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] } }
+}

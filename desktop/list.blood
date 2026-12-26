@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn columns(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-24
+    let selected_all = s.query.scope == 0
+    button(c,mut hits,12,x,166,52,"All",selected_all,s.hovered)
+    button(c,mut hits,13,x+58,166,91,"Windows",s.query.scope == 1,s.hovered)
+    button(c,mut hits,14,x+155,166,72,"WSL 2",s.query.scope == 2,s.hovered)
+    let info = if s.query.origin != "" { "${s.query.origin}   ·   ${s.items.len()}" } else { "${s.items.len()} processes" }
+    label(c,x+244,166,w-365,32,info,6,SOFT,0)
+    button(c,mut hits,15,c.w-128,166,104,"Tree view",s.query.tree,s.hovered)
+
+    let names = ["Name","Environment","PID","CPU","Memory",if s.page == 2 { "Project" } else { "Threads" }]
+    let order = [0u64,1,4,2,3,if s.page == 2 { 6u64 } else { 5u64 }]
+    let edges = [0i32,34,52,61,72,87,100]
+    for i in 0u64..6 {
+        let start = x+w*edges[i]/100
+        let width = x+w*edges[i+1]/100-start
+        let id = 20+order[i]
+        let active = order[i] == s.query.order
+        let name = if active && s.query.reverse { "${names[i]}  ↓" } else if active { "${names[i]}  ↑" } else { names[i] }
+        let color = if active { RED } else if s.hovered == id { PAPER } else { SOFT }
+        label(c,start+5,205,width-10,32,name,2,color,if i > 1 { 2u32 } else { 0u32 })
+        target(mut hits,id,start,204,width,35)
+    }
+    fill(c,x,TOP-1,w,1,EDGE)
+}
+
+priv fn row_line(c: Canvas, s: Screen, it: model.Item, y: i32, id: u64) needs { Win } {
+    let src = s.sources[it.source]
+    let r = src.rows[it.index]
+    let x = main_x(c.w)
+    let w = c.w-x-24
+    let active = selected(s,it)
+    let clr = if it.source == 0 { ICE } else { MINT }
+    let restricted = r.state == "Restricted"
+    if active || s.hovered == id {
+        fill(c,x-4,y,w+8,ROW,if active { 0x302529u32 } else { 0x1d2128u32 })
+    }
+    fill(c,x,y+ROW-1,w,1,0x20232b)
+    if active { fill(c,x-4,y+1,3,ROW-3,RED) }
+    let indent = std.num.min(6u64,it.depth).to_i32()*12
+    let a = x+5+indent
+    if it.depth > 0 {
+        fill(c,a-9,y,1,18,0x49505d)
+        fill(c,a-9,y+17,6,1,0x49505d)
+    }
+    let agent = model.agent_name(r.name)
+    if agent || it.source != 0 {
+        // Use the same terminal chevron in either environment.
+        let ink = if agent { AMBER } else { clr }
+        tile(c,a+1,y+9,19,17,4,if agent { 0x453222u32 } else { 0x16352fu32 })
+        label(c,a+2,y,18,ROW,">_",7,ink,1)
+    } else {
+        glyph(c,a,y,20,ROW,if restricted { 0xe72eu16 } else { 0xe737u16 },if restricted { MUTED } else { clr })
+    }
+    label(c,a+28,y,w*34/100-42-indent,ROW,r.name,0,PAPER,0)
+    let x1 = x+w*34/100
+    let x2 = x+w*52/100
+    let x3 = x+w*61/100
+    let x4 = x+w*72/100
+    let x5 = x+w*87/100
+    dot(c,x1+5,y+15,6,clr)
+    label(c,x1+19,y,x2-x1-21,ROW,src.name,6,clr,0)
+    label(c,x2,y,x3-x2-5,ROW,"${r.pid}",7,SOFT,2)
+    if r.cpu >= 0.1 {
+        let span = std.num.min(1.0,r.cpu/25.0)*(x4-x3-12).to_f64()
+        fill(c,x3+7,y+6,span.to_i32(),ROW-12,0x402529)
+    }
+    let cpu = if restricted { "—" } else { "${num1(r.cpu)}%" }
+    label(c,x3,y,x4-x3-5,ROW,cpu,0,if r.cpu >= 1.0 { RED } else { SOFT },2)
+    label(c,x4,y,x5-x4-5,ROW,mem(r.memory),0,PAPER,2)
+    let extra = if s.page == 2 { if r.project == "" { "—" } else { r.project } } else { "${r.threads}" }
+    label(c,x5+3,y,x+w-x5-8,ROW,extra,6,SOFT,2)
+}
+
+priv fn footer(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let y = c.h-FOOT
+    let w = c.w-x-24
+    fill(c,x,y,w,1,EDGE)
+    if selected_row(s) is .Some(it) {
+        let src = s.sources[it.source]
+        let r = src.rows[it.index]
+        let state = if r.state == "" { "Windows" } else { r.state }
+        let project = if r.project == "" { "" } else { "   ·   ${r.project}" }
+        label(c,x,y+5,w-140,24,"${r.name}   /   ${src.name}",1,PAPER,0)
+        label(c,x,y+27,w-140,22,"PID ${r.pid}    ·    Parent ${r.ppid}    ·    $state$project",6,SOFT,0)
+        if r.can_end {
+            button(c,mut hits,30,c.w-128,y+13,104,"End task",true,s.hovered)
+        } else { label(c,c.w-161,y,137,FOOT,"Read only",1,MUTED,2) }
+    } else {
+        for src in s.sources {
+            if src.error != "" {
+                label(c,x,y,w,FOOT,"${src.name}    ${src.error}",6,AMBER,0)
+                return
+            }
+        }
+        let hint = if s.page == 2 { "Agent names and their child processes. Project names come from Git folders in WSL." }
+            else { "Select a process for details    ·    Ctrl+F  Search    ·    Space  Pause    ·    F5  Refresh" }
+        label(c,x,y,w,FOOT,hint,6,MUTED,0)
+    }
+}
+
+priv fn scrollbar(c: Canvas, s: Screen, mut hits: Vec<Hit>, top: i32, n: u64, count: u64) needs { Win } {
+    if n <= count { return }
+    let height = c.h-FOOT-top
+    let thumb = std.num.max(24i32,height*count.to_i32()/n.to_i32())
+    let shift = (height-thumb)*std.num.min(n-count,s.offset).to_i32()/(n-count).to_i32()
+    tile(c,c.w-13,top,5,height,2,0x20242b)
+    tile(c,c.w-13,top+shift,5,thumb,2,if s.hovered == 31 { SOFT } else { 0x515965u32 })
+    target(mut hits,31,c.w-20,top,20,height)
+}
+
+priv fn processes(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    columns(c,s,mut hits)
+    let count = capacity(c.h)
+    let n = s.items.len()
+    let x = main_x(c.w)
+    if n == 0 {
+        let hint = if s.query.text != "" { "No matching processes" } else if s.query.scope == 2 && s.sources.len() <= 1 { status_wsl(s) }
+            else if s.page == 2 { "No recognized coding agents" } else { "No processes in this view" }
+        label(c,x,TOP,c.w-x-24,c.h-FOOT-TOP,hint,1,SOFT,1)
+    }
+    let start = if count >= n { 0u64 } else { std.num.min(s.offset,n-count) }
+    for i in start..std.num.min(n,start+count) {
+        let y = TOP+(i-start).to_i32()*ROW
+        row_line(c,s,s.items[i],y,1000+i)
+        target(mut hits,1000+i,x-4,y,c.w-x-20,ROW)
+    }
+    scrollbar(c,s,mut hits,TOP,n,count)
+    footer(c,s,mut hits)
+}

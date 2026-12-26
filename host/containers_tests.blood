@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+priv const FRONT: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const BACK: str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+
+test "Docker requires a local absolute docker.exe path" {
+    assert docker_path("D:/Build Tools/Docker/docker.exe")? == r#"D:\Build Tools\Docker\docker.exe"#
+    assert docker_path(r#"C:\cli\DOCKER.EXE"#)? == r#"C:\cli\DOCKER.EXE"#
+    for arg in ["", "docker.exe", "C:docker.exe", "//server/share/docker.exe", "C:/a/../docker.exe",
+        "C:/a/docker.exe --version", "C:/a/docker.cmd", "C:/a:stream/docker.exe", "C:/x\0y/docker.exe"] {
+        assert (try docker_path(arg)) is .Err(_)
+    }
+}
+
+test "Docker inventory retains full IDs and joins out-of-order stats by ID" {
+    let rows = "$FRONT|frontend|registry.local:5000/app:v2|running\r\n$BACK|backend|db:11|running\r\n"
+    let items = docker_inventory(rows)?
+    assert items.len() == 2 && items[0].name == "frontend" && items[0].state == "running"
+    assert items[0].image == "registry.local:5000/app:v2" && items[1].id == BACK
+    docker_metrics(mut items, "$BACK|0.02%|256KiB / 4GiB\n$FRONT|102.63%|1.5GiB / 4GiB\n0123456789ab|9%|2MiB")
+    assert items[0].cpu == "102.63%" && items[0].memory == "1.5GiB / 4GiB"
+    assert items[1].cpu == "0.02%" && items[1].memory == "256KiB / 4GiB"
+}
+
+test "Docker inventory rejects ambiguous rows and accepts an idle engine" {
+    assert docker_inventory("")?.is_empty()
+    assert (try docker_inventory("0123456789ab|frontend|a|running")) is .Err(_)
+    assert (try docker_inventory("$FRONT|frontend|a|running|extra")) is .Err(_)
+    assert (try docker_inventory("$BACK|db|redis")) is .Err(_)
+    let items = docker_inventory("$BACK|db|redis|exited\n")?
+    assert items[0].state == "exited" && items[0].memory == ""
+}
+
+test "Docker actions only accept a complete lowercase hex ID and explicit verbs" {
+    assert docker_args(FRONT, "start")? == ["container", "start", FRONT]
+    assert docker_args(FRONT, "stop")? == ["container", "stop", FRONT]
+    assert docker_args(BACK, "logs")? == ["container", "logs", "--tail", "35", BACK]
+    for id in ["", "--help", "container", "0123456789ab", "$FRONT ", "${FRONT}a", FRONT.replace("a", "z")] {
+        assert (try docker_args(id, "stop")) is .Err(_)
+    }
+    for action in ["restart", "rm", "stop --force", "STOP", "logs -f"] {
+        assert (try docker_args(BACK, action)) is .Err(_)
+    }
+}
+
+test "Docker log display strips terminal controls and bounds UTF-8 output" {
+    assert docker_logs("", "") == "No recent log entries."
+    assert docker_logs("line 1", "line 2") == "line 1\nline 2"
+    assert docker_logs("", "\u{1b}[31mred\u{1b}[0m\0") == "red"
+    let long = ""
+    for i in 0..4000 { long.push("日") }
+    let final = docker_logs(long, "done")
+    assert final.len() <= 8192 && final.starts_with("...\n") && final.ends_with("done")
+}

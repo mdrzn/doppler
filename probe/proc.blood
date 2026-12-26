@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+namespace probe
+
+@derive(Copy)
+priv struct Cpu {
+    priv total: u64
+    priv idle: u64
+}
+
+@derive(Copy)
+priv struct Sample {
+    priv stamp: u64
+    priv ticks: u64
+}
+
+priv struct Entry {
+    priv pid: u64
+    priv ppid: u64
+    priv sample: Sample
+    priv rss: u64
+    priv threads: u64
+    priv state: str
+    priv name: str
+}
+
+// Process names and repository names appear in single-line table cells.
+priv fn label(raw: str) -> str {
+    let name = ""
+    for c in raw.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { name.push(" ") }
+        else { name.push_scalar(c) }
+    }
+    name
+}
+
+priv fn process_state(raw: str) -> str {
+    match raw {
+        "R" => "Running", "S" => "Sleeping", "D" => "I/O wait", "Z" => "Zombie",
+        "T" => "Stopped", "t" => "Tracing", "I" => "Idle", "X" => "Dead",
+        _ => "Unknown",
+    }
+}
+
+// /proc/PID/stat field 2 can contain spaces, newlines and parentheses.
+// Fields following its last ')' are numbered from 3, not from 1.
+priv fn parse_stat(raw: str) -> Option<Entry> {
+    let open = raw.find(" (") ?? return .None
+    let close = std.text.rfind(raw, ")") ?? return .None
+    if close < open + 2 { return .None }
+    let pid = std.num.parse_u64(raw[0..open]) ?? return .None
+    let fields = std.text.words_views(raw[close + 1..raw.len()])
+    if fields.len() < 22 || fields[0].len() != 1 { return .None }
+    let parent = std.num.parse_u64(fields[1]) ?? return .None
+    let user = std.num.parse_u64(fields[11]) ?? return .None
+    let kernel = std.num.parse_u64(fields[12]) ?? return .None
+    if user > std.u64.MAX - kernel { return .None }
+    let threads = std.num.parse_u64(fields[17]) ?? return .None
+    let stamp = std.num.parse_u64(fields[19]) ?? return .None
+    let pages = std.num.parse_i64(fields[21]) ?? return .None
+    let rss = if pages > 0 { pages.to_u64() } else { 0u64 }
+    .Some(Entry {
+        pid, ppid: parent, sample: Sample { stamp, ticks: user + kernel }, threads, rss,
+        name: label(raw[open + 2..close]), state: process_state(fields[0]),
+    })
+}
+
+priv fn parse_cpu(raw: str) -> Option<Cpu> {
+    let end = raw.find("\n") ?? raw.len()
+    let fields = std.text.words_views(raw[0..end])
+    if fields.len() < 9 || fields[0] != "cpu" { return .None }
+    let total = 0u64
+    let idle = 0u64
+    // Guest time is already counted in user and nice. I/O wait is idle.
+    for i in 1u64..=8 {
+        let ticks = std.num.parse_u64(fields[i]) ?? return .None
+        if ticks > std.u64.MAX - total { return .None }
+        total += ticks
+        if i == 4 || i == 5 { idle += ticks }
+    }
+    .Some(Cpu { total, idle })
+}
+
+priv fn delta(before: u64, after: u64) -> u64 {
+    if after >= before { after - before } else { 0 }
+}
+
+priv fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 { return 0.0 }
+    if part >= whole { return 100.0 }
+    100.0 * part.to_f64() / whole.to_f64()
+}
+
+priv fn process_cpu(before: Sample, after: Sample, elapsed: u64) -> f64 {
+    if before.stamp != after.stamp { return 0.0 }
+    percent(delta(before.ticks, after.ticks), elapsed)
+}
+
+priv fn memory(raw: str) -> Option<(u64, u64)> {
+    let total = 0u64
+    let available = std.u64.MAX
+    for line in std.text.lines_views(raw) {
+        if !line.starts_with("MemTotal:") && !line.starts_with("MemAvailable:") { continue }
+        let fields = std.text.words_views(line)
+        if fields.len() != 3 || fields[2] != "kB" { return .None }
+        let kib = std.num.parse_u64(fields[1]) ?? return .None
+        if kib > std.u64.MAX / 1024 { return .None }
+        if fields[0] == "MemTotal:" { total = kib * 1024 }
+        if fields[0] == "MemAvailable:" { available = kib * 1024 }
+    }
+    if total == 0 || available > total { return .None }
+    .Some((total, available))
+}
+
+// Require all four UID slots to agree, including the saved and filesystem
+// IDs. Missing status fields, root or active/permitted capabilities deny end.
+priv fn owner(status: str) -> Option<u64> {
+    let uid = 0u64
+    let permitted = false
+    let effective = false
+    for line in std.text.lines_views(status) {
+        if line.starts_with("Uid:") {
+            let f = std.text.words_views(line)
+            if f.len() != 5 || f[1] != f[2] || f[2] != f[3] || f[3] != f[4] { return .None }
+            uid = std.num.parse_u64(f[1]) ?? return .None
+        }
+        if line.starts_with("CapPrm:") { permitted = line[7..line.len()].trim() == "0000000000000000" }
+        if line.starts_with("CapEff:") { effective = line[7..line.len()].trim() == "0000000000000000" }
+    }
+    if uid == 0 || !permitted || !effective { return .None }
+    .Some(uid)
+}

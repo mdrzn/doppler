@@ -1,0 +1,167 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv const BG: u32 = 0x101216
+priv const PANEL: u32 = 0x181b21
+priv const EDGE: u32 = 0x2a2e36
+priv const PAPER: u32 = 0xf2f4f7
+priv const SOFT: u32 = 0xa5adbc
+priv const MUTED: u32 = 0x858e9f
+priv const RED: u32 = 0xff7269
+priv const ICE: u32 = 0x73c1ff
+priv const MINT: u32 = 0x59d9b3
+priv const AMBER: u32 = 0xf6bf65
+priv const LILAC: u32 = 0xbf9cff
+
+priv struct Canvas {
+    priv dc: u64
+    priv dpi: i32
+    priv w: i32
+    priv h: i32
+    priv fonts: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct Hit {
+    priv id: u64
+    priv x: i32
+    priv y: i32
+    priv w: i32
+    priv h: i32
+}
+
+priv fn target(mut hits: Vec<Hit>, id: u64, x: i32, y: i32, w: i32, h: i32) {
+    hits.push(Hit { id, x, y, w, h })
+}
+
+priv fn locate(hits: Vec<Hit>, x: i32, y: i32) -> u64 {
+    for k in 0..hits.len() {
+        let it = hits[hits.len()-1-k]
+        if x >= it.x && x < it.x+it.w && y >= it.y && y < it.y+it.h { return it.id }
+    }
+    0
+}
+
+priv fn rgb(v: u32) -> u32 { ((v & 255) << 16) | (v & 0xff00) | ((v >> 16) & 255) }
+priv fn px(c: Canvas, n: i32) -> i32 { (n*c.dpi+48)/96 }
+priv fn rect(c: Canvas, x: i32, y: i32, w: i32, h: i32) -> Box {
+    Box { l: px(c,x), t: px(c,y), r: px(c,x+w), b: px(c,y+h) }
+}
+
+priv fn fill(c: Canvas, x: i32, y: i32, w: i32, h: i32, col: u32) needs { Win } {
+    if w <= 0 || h <= 0 { return }
+    let _ = Win.brush(c.dc, rgb(col))
+    let _ = Win.fill(c.dc, rect(c,x,y,w,h), Win.stock(18))
+}
+
+priv fn tile(c: Canvas, x: i32, y: i32, w: i32, h: i32, r: i32, col: u32) needs { Win } {
+    if w <= 0 || h <= 0 { return }
+    let b = rect(c,x,y,w,h)
+    let _ = Win.brush(c.dc, rgb(col))
+    let _ = Win.rounded(c.dc, b.l,b.t,b.r+1,b.b+1,px(c,r*2),px(c,r*2))
+}
+
+priv fn dot(c: Canvas, x: i32, y: i32, d: i32, col: u32) needs { Win } {
+    let b = rect(c,x,y,d,d)
+    let _ = Win.brush(c.dc, rgb(col))
+    let _ = Win.ellipse(c.dc,b.l,b.t,b.r+1,b.b+1)
+}
+
+priv fn add_font(mut c: Canvas, family: str, height: i32, weight: i32) needs { Win } {
+    let font = Win.font(-px(c,height),0,0,0,weight,0,0,0,1,0,0,5,0,wide(family).view_of())
+    c.fonts.push(font)
+}
+
+priv fn label(c: Canvas, x: i32, y: i32, w: i32, h: i32, s: str, font: u64, col: u32, align: u32) needs { Win } {
+    if w <= 0 || s.is_empty() { return }
+    let b = rect(c,x,y,w,h)
+    let _ = Win.select(c.dc,c.fonts[font])
+    let _ = Win.ink(c.dc,rgb(col))
+    let _ = Win.text(c.dc,wide(s).view_of(),-1,mut b,0x8824 + align)
+}
+
+priv fn glyph(c: Canvas, x: i32, y: i32, w: i32, h: i32, code: u16, col: u32) needs { Win } {
+    let text: [u16;2] = [code,0u16]
+    let b = rect(c,x,y,w,h)
+    let _ = Win.select(c.dc,c.fonts[5])
+    let _ = Win.ink(c.dc,rgb(col))
+    let _ = Win.text(c.dc,text[0..2],1,mut b,0x825)
+}
+
+priv fn button(c: Canvas, mut hits: Vec<Hit>, id: u64, x: i32, y: i32, w: i32, text: str, active: bool, hover: u64) needs { Win } {
+    let color = if active { 0x4c292bu32 } else if hover == id { 0x343944u32 } else { 0x252931u32 }
+    tile(c,x,y,w,32,6,color)
+    label(c,x+3,y,w-6,32,text,1,if active { 0xffaba4u32 } else { PAPER },1)
+    target(mut hits,id,x,y,w,32)
+}
+
+priv fn wave(c: Canvas, x: i32, y: i32, color: u32) needs { Win } {
+    let heights = [6i32,14,24,12,30,18,8]
+    for i in 0u64..7 {
+        let ht = heights[i]
+        tile(c,x+5*i.to_i32(),y+15-ht/2,3,ht,2,color)
+    }
+}
+
+priv fn trace(c: Canvas, s: Screen, series: u64, x: i32, y: i32, w: i32, h: i32, col: u32, span: u64, peak: f64) needs { Win } {
+    if s.history.len() <= series || w < 8 || peak <= 0.0 { return }
+    let values = s.history[series]
+    if values.is_empty() { return }
+    let n = std.num.min(span, values.len())
+    let pen = Win.pen(0,px(c,2),rgb(col))
+    let prev = Win.select(c.dc,pen)
+    for k in 0..n {
+        let v = std.num.min(peak,values[values.len()-n+k])
+        let window = std.num.min(span,std.num.max(8u64,n))
+        let a = px(c,x)+(window-n+k).to_i32()*px(c,w)/(window-1).to_i32()
+        let b = px(c,y+h)-(v*px(c,h).to_f64()/peak).to_i32()
+        if k == 0 { let _ = Win.to(c.dc,a,b,0) } else { let _ = Win.line(c.dc,a,b) }
+        if k == n-1 {
+            let _ = Win.brush(c.dc,rgb(col))
+            let _ = Win.ellipse(c.dc,a-px(c,2),b-px(c,2),a+px(c,2),b+px(c,2))
+        }
+    }
+    let _ = Win.select(c.dc,prev)
+    let _ = Win.delete(pen)
+}
+
+// A compact layout for laptop displays and snapped windows. Input and
+// painting must use the same scale for hit testing.
+priv fn ui_scale(hwnd: u64, bounds: Box) -> i32 needs { Win } {
+    let dpi = std.num.max(96i32, Win.dpi(hwnd).to_i32())
+    let fit = std.num.min(bounds.r*96/808,bounds.b*96/460)
+    std.num.max(80i32,std.num.min(dpi,fit))
+}
+
+priv fn paint(hwnd: u64, s: Screen) -> Vec<Hit> needs { Win } {
+    let b = Box {}
+    let _ = Win.size(hwnd,mut b)
+    if b.r <= 0 || b.b <= 0 { return [] }
+    let dest = Win.get_dc(hwnd)
+    let dc = Win.create_dc(dest)
+    let bmp = Win.bitmap(dest,b.r,b.b)
+    let old = Win.select(dc,bmp)
+    let _ = Win.select(dc,Win.stock(18))
+    let _ = Win.select(dc,Win.stock(8))
+    let _ = Win.bg(dc,1)
+    let dpi = ui_scale(hwnd,b)
+    let c = Canvas { dc, dpi, w: (b.r*96+dpi-1)/dpi, h: (b.b*96+dpi-1)/dpi }
+    add_font(mut c,"Segoe UI",14,400)
+    add_font(mut c,"Segoe UI",14,600)
+    add_font(mut c,"Segoe UI",12,600)
+    add_font(mut c,"Segoe UI",24,600)
+    add_font(mut c,"Segoe UI",19,600)
+    add_font(mut c,"Segoe MDL2 Assets",16,400)
+    add_font(mut c,"Segoe UI",13,400)
+    add_font(mut c,"Consolas",14,400)
+    let hits: Vec<Hit> = []
+    fill(c,0,0,c.w,c.h,BG)
+    render(c,s,mut hits)
+    let _ = Win.blit(dest,0,0,b.r,b.b,dc,0,0,0x00cc0020)
+    let _ = Win.select(dc,old)
+    let _ = Win.delete(bmp)
+    let _ = Win.delete_dc(dc)
+    for font in c.fonts { let _ = Win.delete(font) }
+    let _ = Win.release(hwnd,dest)
+    hits
+}

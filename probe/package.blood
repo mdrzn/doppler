@@ -1,0 +1,7 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [Dep { name: "model" }]
+    caps: [.Fs, .Stdio, .Env, .Clock]
+    ffi: Ffi { symbols: ["getpagesize", "getpid", "syscall", "close"] }
+}

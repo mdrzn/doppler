@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn schedule(mut s: Screen, jobs: std.sync.Sink<Job>, now: u64) {
+    if s.paused { return }
+    if s.prefs.wsl && !s.wsl_busy && (s.last_linux == 0 || now-s.last_linux >= std.num.max(2000u64,s.prefs.interval)) {
+        if jobs.try_send(Job.PollWsl) is .Ok(_) {
+            s.wsl_busy = true
+            s.last_linux = now
+        }
+    }
+    if s.page == 3 && !s.controlling && !s.docker_busy && (s.last_docker == 0 || now-s.last_docker >= 5000) {
+        if jobs.try_send(Job.Containers) is .Ok(_) {
+            s.docker_busy = true
+            s.last_docker = now
+        }
+    }
+}
+
+priv fn check_memory(mut s: Screen, hwnd: u64) needs { Win } {
+    if !s.prefs.alerts { return }
+    let value = share(s.sources[0])
+    if value < 85.0 { s.alerted = false }
+    if !s.alerted && value >= 90.0 {
+        s.alerted = true
+        notify(mut s,"Windows is using ${num1(value)}% of physical memory.")
+        if s.tray_live { let _ = tray(hwnd,1,s.notice) }
+    }
+}
+
+priv fn step(mut s: Screen, hwnd: u64, mut win: host.WinSampler, mut counters: host.Counters,
+    jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Update>) -> bool needs { Win, host.Win, host.Pdh } {
+    let now = Win.clock()
+    let dirty = pump(mut s,updates,hwnd)
+    if s.notice != "" && s.expires <= now { s.notice = ""; dirty = true }
+    if s.prefs.tray && !s.tray_live && Win.minimized(hwnd) != 0 && Win.visible(hwnd) != 0 {
+        if tray(hwnd,0,"") {
+            s.tray_live = true
+            let _ = Win.show(hwnd,0)
+        }
+    }
+    schedule(mut s,jobs,now)
+    if !s.paused && (s.last_win == 0 || now-s.last_win >= s.prefs.interval) {
+        s.sources[0] = host.windows(mut win)
+        s.perf = host.perf(mut counters)
+        s.last_win = now
+        refresh(mut s)
+        record(mut s)
+        check_memory(mut s,hwnd)
+        dirty = true
+    }
+    dirty
+}
+
+priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync.Sink<Job>) -> bool needs { Win, host.Win, std.sys.Env, std.sys.Fs } {
+    let kind = msg.kind
+    if kind == 0x8002 {
+        let _ = Win.show(hwnd,9)
+        let _ = Win.focus(hwnd)
+        if s.tray_live { let _ = tray(hwnd,2,""); s.tray_live = false }
+        return true
+    }
+    let bounds = Box {}
+    let _ = Win.size(hwnd,mut bounds)
+    let dpi = ui_scale(hwnd,bounds)
+    let h = (bounds.b*96+dpi-1)/dpi
+    if kind == 0x200 || kind == 0x201 || kind == 0x202 {
+        let x = (msg.lp & 65535).to_i32()*96/dpi
+        let yy = ((msg.lp >> 16) & 65535).to_i32()
+        let y = (if yy > 32767 { yy-65536 } else { yy })*96/dpi
+        let id = locate(hits,x,y)
+        let old = s.hovered
+        s.hovered = id
+        if kind == 0x201 {
+            if id == 31 { s.dragging = true; let _ = Win.capture(hwnd) }
+            else { activate(mut s,hwnd,id,jobs) }
+        }
+        if kind == 0x202 && s.dragging { s.dragging = false; let _ = Win.uncapture() }
+        if s.dragging { drag(mut s,y,h); return true }
+        return kind != 0x200 || id != old
+    }
+    if kind == 0x20a {
+        let d = (msg.wp >> 16) & 65535
+        if d > 32767 { s.offset = std.num.min(s.offset+std.num.max(1u64,(65536-d)/40),scroll_limit(s,h)) }
+        else { s.offset -= std.num.min(s.offset,std.num.max(1u64,d/40)) }
+        return true
+    }
+    if kind == 0x100 && (msg.lp & 0x40000000) != 0 && (msg.wp == 46 || (msg.wp == 32 && !s.search)) { return false }
+    if kind == 0x100 && key_down(mut s,hwnd,msg.wp,h,jobs) { return true }
+    if kind == 0x102 { type_code(mut s,msg.wp); return true }
+    let _ = Win.translate(msg)
+    let _ = Win.dispatch(msg)
+    false
+}
+
+priv fn run_ui(hwnd: u64, jobs: std.sync.Sink<Job>, updates: std.sync.Channel<Update>) -> u8 needs { std.sys.Env, std.sys.Fs, Win, host.Win, host.Pdh } {
+    let win = host.WinSampler {}
+    let counters = host.Counters.new()
+    defer host.release_perf(mut counters)
+    let s = Screen { prefs: settings() }
+    s.sources.push(host.windows(mut win))
+    refresh(mut s)
+    schedule(mut s,jobs,Win.clock())
+    if s.prefs.top { pin(hwnd,true) }
+    let _ = Win.show(hwnd,4)
+    let _ = Win.timer(hwnd,1,100,0)
+    let hits = paint(hwnd,s)
+    let _ = host.perf(mut counters)
+    let m = Msg {}
+    while Win.get(mut m,0,0,0) > 0 {
+        let dirty = if m.kind == 15 && m.hwnd == hwnd {
+            let _ = Win.validate(hwnd,0)
+            true
+        } else if m.kind == 275 && m.hwnd == hwnd {
+            step(mut s,hwnd,mut win,mut counters,jobs,updates)
+        } else if m.hwnd == hwnd {
+            input(mut s,hwnd,m,hits,jobs)
+        } else {
+            let _ = Win.translate(m)
+            let _ = Win.dispatch(m)
+            false
+        }
+        if dirty && Win.minimized(hwnd) == 0 && Win.visible(hwnd) != 0 {
+            hits = paint(hwnd,s)
+        }
+    }
+    if s.tray_live { let _ = tray(hwnd,2,"") }
+    0
+}

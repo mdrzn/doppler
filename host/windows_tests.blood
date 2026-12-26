@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+test "CPU samples match process birth times and never exceed machine capacity" {
+    let last = WinReading { stamp: 10, ticks: 200, eligible: true }
+    assert cpu_share(.None, 10, 300, 400) == 0.0
+    assert cpu_share(.Some(last), 10, 300, 400) == 25.0
+    assert cpu_share(.Some(last), 11, 300, 400) == 0.0
+    assert cpu_share(.Some(last), 10, 100, 400) == 0.0
+    assert cpu_share(.Some(last), 10, 300, 0) == 0.0
+    assert cpu_share(.Some(last), 10, 900, 400) == 100.0
+}
+
+@target(os: "windows")
+test "Windows takes a live snapshot without marking this process as a target" {
+    provide { Win } {
+        let own = Win.pid().to_u64()
+        let sampler = WinSampler {}
+        let first = windows(mut sampler)
+        assert first.error.is_empty()
+        assert first.total > 0 && first.available <= first.total
+        assert first.cpu == 0.0
+        let stamp = 0u64
+        for row in first.rows {
+            assert row.cpu == 0.0
+            if row.can_end { assert row.pid > 4 && row.stamp != 0 }
+            if row.pid == own {
+                assert !row.can_end
+                assert row.memory > 0 && row.threads > 0
+                assert !row.name.is_empty()
+                stamp = row.stamp
+            }
+        }
+        assert stamp != 0
+        let next = windows(mut sampler)
+        assert next.error.is_empty()
+        assert next.cpu >= 0.0 && next.cpu <= 100.0
+        assert next.rows.any { r => r.pid == own && r.stamp == stamp }
+        for row in next.rows { assert row.cpu >= 0.0 && row.cpu <= 100.0 }
+    }
+}
+
+@target(os: "windows")
+test "Windows rejects reserved process IDs, missing stamps and self before opening handles" {
+    provide { Win } {
+        let own = Win.pid().to_u64()
+        for pid in [0u64, 4, std.u32.MAX.to_u64() + 1] {
+            assert !end_windows(pid, 1).is_empty()
+        }
+        assert !end_windows(own, 0).is_empty()
+        assert end_windows(own, 1) == "Doppler cannot end itself"
+    }
+}

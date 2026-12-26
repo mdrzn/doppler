@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+@repr(C)
+@derive(Copy)
+priv struct PdhValue {
+    priv status: u32 = 0
+    priv padding: u32 = 0
+    priv number: f64 = 0.0
+}
+
+@target(os: "windows")
+pub shareable extern service Pdh {
+    fn open(source: u64, user: u64, mut query: u64) -> u32 = "PdhOpenQueryW"
+    fn add(query: u64, @ptr path: [u16], user: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW"
+    fn collect(query: u64) -> u32 = "PdhCollectQueryData"
+    fn single(counter: u64, format: u32, kind: u64, mut output: PdhValue) -> u32 = "PdhGetFormattedCounterValue"
+    fn many(counter: u64, format: u32, mut bytes: u32, mut count: u32, @ptr mut out: [u64]) -> u32 = "PdhGetFormattedCounterArrayW"
+    fn to_utf8(cp: u32, flags: u32, source: u64, len: i32, @ptr mut output: [u8], cap: i32, fallback: u64, used: u64) -> i32 = "WideCharToMultiByte"
+    fn close(query: u64) -> u32 = "PdhCloseQuery"
+}
+
+pub struct Counters {
+    priv query: u64 = 0
+    priv reads: u64 = 0
+    priv writes: u64 = 0
+    priv inbound: u64 = 0
+    priv outbound: u64 = 0
+    priv engines: u64 = 0
+    // Reuse a single aligned array across counters and polling cycles.
+    priv buffer: Vec<u64> = []
+}
+
+pub fn Counters.new() -> Counters { Counters {} }
+
+priv const PDH_DOUBLE: u32 = 0x8200 // PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
+priv const PDH_MORE: u32 = 0x800007d2
+
+/// Closing a PDH query closes all its constituent counter handles.
+pub fn release_perf(mut c: Counters) needs { Pdh } {
+    if c.query != 0 { let _ = Pdh.close(c.query) }
+    c = Counters {}
+}
+
+priv fn pdh_add(query: u64, path: str) -> u64 needs { Pdh } {
+    let utf16 = std.utf16.utf8_to_utf16(path)
+    utf16.push(0)
+    let handle = 0u64
+    if Pdh.add(query, utf16, 0, mut handle) == 0 { handle } else { 0 }
+}
+
+priv fn pdh_valid(status: u32, value: f64) -> bool {
+    // PDH_CSTATUS_VALID_DATA and PDH_CSTATUS_NEW_DATA
+    status <= 1 && value.is_finite() && value >= 0.0
+}
+
+priv fn pdh_value(counter: u64) -> Option<f64> needs { Pdh } {
+    let v = PdhValue {}
+    if counter != 0 && Pdh.single(counter, PDH_DOUBLE, 0, mut v) == 0 && pdh_valid(v.status, v.number) {
+        return .Some(v.number)
+    }
+    .None
+}
+
+// The PDH array owns the instance names. Convert in place while the caller
+// still holds the array. WideCharToMultiByte includes the terminating NUL.
+priv fn pdh_name(address: u64) -> str needs { Pdh } {
+    if address == 0 { return "" }
+    let bytes: [u8; 1024] = [0u8; 1024]
+    let n = Pdh.to_utf8(65001, 128, address, -1, mut bytes, 1024, 0, 0)
+    if n <= 1 || n > 1024 { return "" }
+    std.text.from_utf8_slice(bytes[0..n.to_u64() - 1]) ?? ""
+}
+
+// Windows exposes an instance per PID and engine. Group by adapter LUID,
+// physical adapter and engine, ignoring process ID and type suffix.
+priv fn pdh_engine(name: str) -> str {
+    let start = name.find("_luid_") ?? name.len()
+    let end = name.find("_engtype_") ?? name.len()
+    if start >= end || !name.contains("_phys_") || !name.contains("_eng_") { return "" }
+    name[start..end].clone()
+}
+
+priv fn pdh_sum(buffer: Vec<u64>, count: u64, gpu: bool) -> Option<f64> needs { Pdh } {
+    if count > buffer.len() / 3 { return .None }
+    let totals: Map<str, f64> = Map.new()
+    let any = false
+    let result = 0.0
+    for i in 0..count {
+        // x64 PDH_FMT_COUNTERVALUE_ITEM_W occupies three 64-bit words:
+        // the name pointer, a DWORD status plus padding and the double.
+        let status = (buffer[3 * i + 1] & 0xffff_ffff).to_u32()
+        let value = std.f64.from_bits(buffer[3 * i + 2])
+        if !pdh_valid(status, value) { continue }
+        let name = pdh_name(buffer[3 * i])
+        if name.is_empty() || name == "_Total" { continue }
+        if gpu {
+            let engine = pdh_engine(name)
+            if engine.is_empty() { continue }
+            let busy = (totals.lookup(engine) ?? 0.0) + value
+            totals.insert(engine, busy)
+            result = std.num.max(result, std.num.min(busy, 100.0))
+        } else {
+            result += value
+        }
+        any = true
+    }
+    if any && result.is_finite() { .Some(result) } else { .None }
+}
+
+priv fn pdh_array(counter: u64, gpu: bool, mut data: Vec<u64>) -> Option<f64> needs { Pdh } {
+    if counter == 0 { return .None }
+    let initial = if gpu { 16_384u64 } else { 512u64 }
+    let size = std.num.max(initial, data.len())
+    while size <= 524_288 {
+        if data.len() < size { data = Vec.filled<u64>(size, 0) }
+        let bytes = (size * 8).to_u32()
+        let count = 0u32
+        let rc = Pdh.many(counter, PDH_DOUBLE, mut bytes, mut count, mut data)
+        if rc == 0 { return pdh_sum(data, count.to_u64(), gpu) }
+        if rc != PDH_MORE { return .None }
+        // The instance list can change between calls. Retry with bounded
+        // geometric growth independently of PDH's second size estimate.
+        size *= 2
+    }
+    .None
+}
+
+/// Keep the same query between samples. Rate counters require two readings.
+/// Missing drivers or unavailable counters leave only their own metric unset.
+pub fn perf(mut c: Counters) -> model.Perf needs { Pdh } {
+    let result = model.Perf {}
+    if c.query == 0 {
+        let handle = 0u64
+        if Pdh.open(0, 0, mut handle) != 0 { return result }
+        c.query = handle
+        c.reads = pdh_add(handle, r#"\PhysicalDisk(_Total)\Disk Read Bytes/sec"#)
+        c.writes = pdh_add(handle, r#"\PhysicalDisk(_Total)\Disk Write Bytes/sec"#)
+        c.inbound = pdh_add(handle, r#"\Network Interface(*)\Bytes Received/sec"#)
+        c.outbound = pdh_add(handle, r#"\Network Interface(*)\Bytes Sent/sec"#)
+        c.engines = pdh_add(handle, r#"\GPU Engine(*)\Utilization Percentage"#)
+        let _ = Pdh.collect(handle)
+        return result
+    }
+    if Pdh.collect(c.query) != 0 { return result }
+    if pdh_value(c.reads) is .Some(read) && pdh_value(c.writes) is .Some(write) {
+        result.disk_read = read
+        result.disk_write = write
+        result.disk_ok = true
+    }
+    if pdh_array(c.inbound, false, mut c.buffer) is .Some(received) && pdh_array(c.outbound, false, mut c.buffer) is .Some(sent) {
+        result.received = received
+        result.sent = sent
+        result.net_ok = true
+    }
+    result.gpu = pdh_array(c.engines, true, mut c.buffer) ?? -1.0
+    result
+}
+
+test "PDH accepts fresh nonnegative rates and rejects invalid or nonfinite samples" {
+    assert pdh_valid(0, 0.0) && pdh_valid(1, 15000000.0)
+    assert !pdh_valid(2, 1.0) && !pdh_valid(1, -2.0)
+    assert !pdh_valid(0, std.f64.NAN) && !pdh_valid(1, std.f64.INFINITY)
+}
+
+test "GPU counters share an engine across PIDs but distinguish adapters and engines" {
+    let a = pdh_engine("pid_42_luid_0x0000_0x0001_phys_0_eng_3_engtype_3D")
+    let b = pdh_engine("pid_43_luid_0x0000_0x0001_phys_0_eng_3_engtype_3D")
+    let c = pdh_engine("pid_42_luid_0x0000_0x0002_phys_0_eng_3_engtype_3D")
+    let d = pdh_engine("pid_42_luid_0x0000_0x0001_phys_0_eng_4_engtype_3D")
+    assert a == "_luid_0x0000_0x0001_phys_0_eng_3"
+    assert a == b && a != c && a != d
+    assert pdh_engine("_Total") == ""
+}

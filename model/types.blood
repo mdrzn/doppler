@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+/// Stamp is a birth identifier in native units, unique together with the source and PID.
+/// CPU is a share of the entire machine in percent. All memory values are bytes.
+@derive(std.Json)
+pub struct Row {
+    pub name: str
+    pub pid: u64
+    pub ppid: u64 = 0
+    pub stamp: u64 = 0
+    pub cpu: f64 = 0.0
+    pub memory: u64 = 0
+    pub project: str = ""
+    pub threads: u64 = 0
+    pub state: str = ""
+    pub can_end: bool = false
+}
+
+@derive(std.Json)
+pub struct Source {
+    pub name: str
+    pub rows: Vec<Row> = []
+    pub cpu: f64 = 0.0
+    pub total: u64 = 0
+    pub available: u64 = 0
+    pub error: str = ""
+}
+
+@derive(std.Json, Copy)
+pub struct Perf {
+    pub disk_read: f64 = 0.0
+    pub disk_write: f64 = 0.0
+    pub received: f64 = 0.0
+    pub sent: f64 = 0.0
+    pub gpu: f64 = -1.0
+    pub disk_ok: bool = false
+    pub net_ok: bool = false
+}
+
+@derive(std.Json)
+pub struct Container {
+    pub id: str
+    pub name: str
+    pub image: str
+    pub state: str
+    pub cpu: str = ""
+    pub memory: str = ""
+}
+
+@derive(std.Json)
+pub struct Docker {
+    pub items: Vec<Container> = []
+    pub error: str = ""
+}

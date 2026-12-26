@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+test "WSL redirected names decode UTF-16LE with and without BOM and UTF-8" {
+    let names = "Ubuntu\r\n日本語-🧪\r\n"
+    let bytes = std.bytes.Bytes.new()
+    for c in std.utf16.utf8_to_utf16(names) { bytes.push_u16_le(c) }
+    assert wsl_text(bytes)? == names
+    let with_bom = std.bytes.Bytes.new()
+    with_bom.push_u16_le(0xfeff)
+    with_bom.push_bytes(bytes)
+    with_bom.push_u16_le(0)
+    assert wsl_text(with_bom)? == names
+    assert wsl_text(names)? == names
+    assert wsl_text("\u{feff}$names")? == names
+    assert wsl_text("")? == ""
+}
+
+test "WSL listing refuses truncated UTF-16 and lone surrogates" {
+    let odd: Vec<u8> = [0xffu8, 0xfe, 0x41]
+    let broken: Vec<u8> = [0xffu8, 0xfe, 0x00, 0xd8]
+    assert (try wsl_text(odd)) is .Err(_)
+    assert (try wsl_text(broken)) is .Err(_)
+}
+
+test "WSL listing keeps only present WSL 2 names regardless of language" {
+    let quiet = "Ubuntu\r\nUbuntu-24.04\r\nUbuntu Dev\r\n日本語\r\nLegacy\r\n"
+    let table = "  NOME    STATO    VERSIONE\r\n* Ubuntu Dev   In esecuzione   2\r\n  Legacy   In esecuzione   1\r\n  日本語    実行中    2\r\n  Ubuntu-24.04  In esecuzione   2\r\n  Other  Unknown  2\r\n"
+    assert wsl_names(quiet, table) == ["Ubuntu Dev", "日本語", "Ubuntu-24.04"]
+    assert wsl_names(quiet, "").is_empty()
+    assert wsl_names("", table).is_empty()
+    assert wsl_names("A", "A   Running   2\nA   Running    2") == ["A"]
+    assert wsl_names("A", "AA   Running   2\nA   Running    12").is_empty()
+}
+
+test "WSL arguments use the actual sibling path and one argument per name" {
+    let helper = wsl_helper(r#"C:\Users\André & me\Doppler.exe"#)?
+    assert helper == "/mnt/c/Users/André & me/doppler-probe"
+    assert wsl_helper(r#"\\?\D:\Doppler.exe"#)? == "/mnt/d/doppler-probe"
+    assert (try wsl_helper(r#"\\server\share\app.exe"#)) is .Err(_)
+    assert (try wsl_helper("app.exe")) is .Err(_)
+    let argv = wsl_probe_args("Ubuntu Dev", helper)
+    assert argv == ["--distribution", "Ubuntu Dev", "--cd", "/", "--exec", helper.clone()]
+}
+
+test "WSL refuses option-like names and malformed identifiers" {
+    for name in ["", "-e", "--exec", "bad\nname", "a\0b", "A/B", "\"cmd\"", " trailing"] {
+        assert !wsl_name_ok(name)
+    }
+    assert wsl_name_ok("Ubuntu Dev")
+    assert wsl_error("no permission\nextra", "fallback") == "no permission"
+    assert wsl_error("", "fallback") == "fallback"
+}
+
+test "A missing helper gives a portable instruction without exposing the install path" {
+    let msg = wsl_error("WSL ERROR: execvpe(/mnt/c/Users/test/doppler-probe) failed", "")
+    assert msg.contains("beside Doppler.exe") && !msg.contains("Users")
+}

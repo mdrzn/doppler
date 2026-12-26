@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv const NAMES: [str;5] = ["Processes","Performance","Coding agents","Containers","Settings"]
+priv const ICONS: [u16;5] = [0xe8a9,0xe9d9,0xe943,0xe7b8,0xe713]
+priv const TOP: i32 = 240
+priv const ROW: i32 = 35
+priv const FOOT: i32 = 58
+
+priv fn capacity(h: i32) -> u64 { std.num.max(1i32,(h-TOP-FOOT)/ROW).to_u64() }
+priv fn side(w: i32) -> i32 { if w >= 1040 { 204 } else { 170 } }
+priv fn main_x(w: i32) -> i32 { side(w)+24 }
+
+priv fn status_wsl(s: Screen) -> str {
+    if !s.prefs.wsl { return "Disabled" }
+    if s.waiting { return "Connecting…" }
+    if s.sources.len() <= 1 { return "No active distro" }
+    let gi = guest_index(s)
+    if gi == 0 { return "Unavailable" }
+    mem(used(s.sources[gi]))
+}
+
+priv fn sidebar(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let edge = side(c.w)
+    fill(c,0,0,edge,c.h,0x15181e)
+    fill(c,edge,0,1,c.h,0x252830)
+    wave(c,23,23,RED)
+    label(c,66,14,edge-70,46,"Doppler",4,PAPER,0)
+    for i in 0u64..5 {
+        let y = if i == 4 { c.h-58 } else { 86+46*i.to_i32() }
+        let current = s.page == i
+        let color = if current { PAPER } else { SOFT }
+        if current || s.hovered == i+1 {
+            tile(c,12,y,edge-24,40,7,if current { 0x332427u32 } else { 0x21252du32 })
+        }
+        if current { tile(c,12,y+10,3,20,2,RED) }
+        if i == 2 { label(c,20,y,28,40,">_",7,if current { RED } else { SOFT },1) }
+        else { glyph(c,20,y,28,40,ICONS[i],if current { RED } else { SOFT }) }
+        label(c,55,y,edge-64,40,NAMES[i],1,color,0)
+        target(mut hits,i+1,12,y,edge-24,40)
+    }
+    fill(c,22,288,edge-44,1,EDGE)
+    label(c,24,301,edge-48,25,"ENVIRONMENTS",2,MUTED,0)
+    let size = std.num.max(0i32,(c.h-436)/35).to_u64()
+    for i in 0..std.num.min(size,std.num.max(2u64,s.sources.len())) {
+        let y = 333+i.to_i32()*35
+        let live = i < s.sources.len()
+        let name = if live { s.sources[i].name } else { "WSL 2" }
+        let ok = live && s.sources[i].error == ""
+        let col = if !ok { MUTED } else if i == 0 { ICE } else { MINT }
+        if s.hovered == 100+i { tile(c,12,y,edge-24,33,6,0x21252d) }
+        dot(c,25,y+13,7,col)
+        label(c,43,y,edge-112,33,name,0,if ok { PAPER } else { MUTED },0)
+        let count = if ok { "${s.sources[i].rows.len()}" } else if s.waiting && s.prefs.wsl { "…" } else { "—" }
+        label(c,edge-65,y,40,33,count,7,col,2)
+        target(mut hits,100+i,12,y,edge-24,33)
+    }
+    if c.h > 514 {
+        let interval = if s.paused { "Paused" } else { "Live   ·   ${s.prefs.interval/1000}s" }
+        dot(c,26,c.h-92,7,if s.paused { AMBER } else { MINT })
+        label(c,43,c.h-106,edge-55,34,interval,6,SOFT,0)
+        fill(c,22,c.h-65,edge-44,1,EDGE)
+    }
+}
+
+priv fn header(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    label(c,x,14,210,47,NAMES[s.page],3,PAPER,0)
+    let right = c.w-24
+    if s.page == 4 { return }
+    if s.page == 0 || s.page == 2 {
+        let width = std.num.min(315i32,right-x-314)
+        let a = right-108-width
+        if width >= 160 {
+            tile(c,a,20,width,36,7,if s.search { RED } else { EDGE })
+            tile(c,a+1,21,width-2,34,6,PANEL)
+            glyph(c,a+7,20,26,36,0xe721,SOFT)
+            let empty = s.query.text.is_empty()
+            let text = if s.search { "${s.query.text}|" } else if empty { "Search processes" } else { s.query.text }
+            label(c,a+38,20,width-72,36,text,0,if empty && !s.search { MUTED } else { PAPER },0)
+            target(mut hits,10,a,20,width,36)
+            if !empty {
+                glyph(c,a+width-31,20,29,36,0xe711,SOFT)
+                target(mut hits,16,a+width-32,20,32,36)
+            } else if width > 242 && !s.search {
+                label(c,a+width-68,20,54,36,"Ctrl+F",2,MUTED,2)
+            }
+        }
+    }
+    button(c,mut hits,11,right-92,22,92,if s.paused { "Resume" } else { "Pause" },s.paused,s.hovered)
+}
+
+priv fn overview(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-24
+    let win = s.sources[0]
+    let cpu = "${num1(win.cpu)}%"
+    let ram = "${num1(share(win))}%"
+    let guest = status_wsl(s)
+    let summary = [cpu,ram,guest]
+    let labels = ["Windows CPU","Physical memory","WSL 2 memory"]
+    let colors = [RED,ICE,MINT]
+    tile(c,x,76,w,76,9,PANEL)
+    for i in 0u64..3 {
+        let a = x+w*i.to_i32()/3
+        if i > 0 { fill(c,a,91,1,46,EDGE) }
+        label(c,a+18,85,w/3-28,22,labels[i],2,SOFT,0)
+        let valid = i != 2 || guest_index(s) != 0
+        label(c,a+17,104,w/3-26,36,summary[i],if valid { 3u64 } else { 1u64 },if valid { PAPER } else { MUTED },0)
+        if valid { trace(c,s,i,a+138,96,w/3-156,37,colors[i],25,100.0) }
+    }
+    target(mut hits,2,x,76,w,76)
+}
+
+priv fn render(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    if c.w < 803 || c.h < 455 {
+        wave(c,18,16,RED)
+        label(c,18,56,c.w-30,55,"Enlarge the window to see Doppler.",1,PAPER,0)
+        return
+    }
+    sidebar(c,s,mut hits)
+    header(c,s,mut hits)
+    if s.page == 1 { performance(c,s) }
+    else if s.page == 3 { containers_page(c,s,mut hits) }
+    else if s.page == 4 { prefs_page(c,s,mut hits) }
+    else {
+        overview(c,s,mut hits)
+        processes(c,s,mut hits)
+    }
+    if s.notice != "" {
+        let x = main_x(c.w)
+        tile(c,x,c.h-FOOT-48,c.w-x-24,44,7,0x49332b)
+        label(c,x+15,c.h-FOOT-48,c.w-x-54,44,s.notice,1,0xffd0a6,0)
+        target(mut hits,17,x,c.h-FOOT-48,c.w-x-24,44)
+    }
+}

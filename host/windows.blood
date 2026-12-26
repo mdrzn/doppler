@@ -1,0 +1,245 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+// All Win32 structures here use the x64 ABI. Toolhelp supplies process
+// names and parents even when the OS refuses process queries.
+@repr(C)
+priv struct ProcessEntry {
+    priv size: u32 = 568
+    priv usage: u32 = 0
+    priv pid: u32 = 0
+    priv heap_id: u64 = 0
+    priv module_id: u32 = 0
+    priv threads: u32 = 0
+    priv parent: u32 = 0
+    priv priority: i32 = 0
+    priv flags: u32 = 0
+    priv image: [u16; 260] = [0u16; 260]
+}
+
+@repr(C)
+@derive(Copy)
+priv struct MemoryStatus {
+    priv size: u32 = 64
+    priv load: u32 = 0
+    priv total: u64 = 0
+    priv available: u64 = 0
+    priv paging_and_virtual: [u64; 5] = [0u64; 5]
+}
+
+@repr(C)
+priv struct ProcessMemory {
+    priv size: u32 = 72
+    priv faults: u32 = 0
+    priv peak: u64 = 0
+    priv working_set: u64 = 0
+    priv quotas_and_paging: [u64; 6] = [0u64; 6]
+}
+
+// The runtime's declaration of TerminateProcess uses a pointer handle.
+@derive(Copy)
+@repr(transparent)
+priv struct Handle { priv address: u64 }
+
+@target(os: "windows")
+pub shareable extern service Win {
+    priv fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
+    priv fn first(handle: u64, mut entry: ProcessEntry) -> i32 = "Process32FirstW"
+    priv fn next(handle: u64, mut entry: ProcessEntry) -> i32 = "Process32NextW"
+    priv fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess"
+    priv fn close(handle: u64) -> i32 = "CloseHandle"
+    priv fn last_error() -> u32 = "GetLastError"
+    priv fn pid() -> u32 = "GetCurrentProcessId"
+    priv fn times(handle: u64, mut born: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
+    priv fn system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
+    priv fn now(mut time: u64) = "GetSystemTimeAsFileTime"
+    priv fn memory(handle: u64, mut info: ProcessMemory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
+    priv fn system_memory(mut info: MemoryStatus) -> i32 = "GlobalMemoryStatusEx"
+    priv fn critical(handle: u64, mut critical: i32) -> i32 = "IsProcessCritical"
+    priv fn info(handle: u64, kind: u32, mut value: u32, size: u32) -> i32 = "GetProcessInformation"
+    priv fn token(handle: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken"
+    priv fn token_info(token: u64, kind: u32, @ptr mut data: [u8], size: u32, mut used: u32) -> i32 = "GetTokenInformation"
+    priv fn terminate(handle: Option<Handle>, code: u32) -> i32 = "TerminateProcess"
+}
+
+priv const QUERY: u32 = 0x1000
+priv const TERMINATE: u32 = 0x0001
+priv const PROCESS_SNAPSHOT: u32 = 0x0002
+priv const END_OF_LIST: u32 = 18
+priv const TOKEN_QUERY: u32 = 8
+priv const TOKEN_STATISTICS: u32 = 10
+priv const TOKEN_SESSION_ID: u32 = 12
+priv const TOKEN_ELEVATION: u32 = 20
+priv const PROTECTION_LEVEL_INFO: u32 = 7
+priv const PROTECTION_NONE: u32 = 0xffff_fffe
+
+@derive(Copy)
+pub struct WinReading {
+    priv stamp: u64
+    priv ticks: u64
+    priv eligible: bool
+}
+
+/// Keep one prior reading per PID. No process or token handles survive a sample.
+pub struct WinSampler {
+    pub previous: Map<u64, WinReading> = Map.new()
+    pub total: u64 = 0
+    pub idle: u64 = 0
+}
+
+priv fn share(delta: u64, total: u64) -> f64 {
+    if total == 0 { return 0.0 }
+    100.0 * std.num.min(delta, total).to_f64() / total.to_f64()
+}
+
+priv fn cpu_share(last: Option<WinReading>, stamp: u64, ticks: u64, elapsed: u64) -> f64 {
+    if last is .Some(r) && stamp != 0 && stamp == r.stamp && ticks >= r.ticks {
+        return share(ticks - r.ticks, elapsed)
+    }
+    0.0
+}
+
+// Compare logon sessions, not account names. Reject service session 0,
+// elevated targets and any process whose status cannot be established.
+priv fn interactive_logon(handle: u64) -> u64 needs { Win } {
+    let token = 0u64
+    if Win.token(handle, TOKEN_QUERY, mut token) == 0 { return 0 }
+    defer { let _ = Win.close(token) }
+    let data: [u8; 56] = [0u8; 56]
+    let used = 0u32
+    if Win.token_info(token, TOKEN_SESSION_ID, mut data, 4, mut used) == 0 ||
+        used != 4 || std.bytes.load_u32_le(data, 0) == 0 { return 0 }
+    if Win.token_info(token, TOKEN_ELEVATION, mut data, 4, mut used) == 0 ||
+        used != 4 || std.bytes.load_u32_le(data, 0) != 0 { return 0 }
+    if Win.token_info(token, TOKEN_STATISTICS, mut data, 56, mut used) == 0 || used != 56 { return 0 }
+    // TOKEN_STATISTICS.AuthenticationId is the second eight-byte LUID.
+    std.bytes.load_u64_le(data, 8)
+}
+
+priv fn current_logon() -> u64 needs { Win } {
+    let handle = Win.open(QUERY, 0, Win.pid())
+    if handle == 0 { return 0 }
+    defer { let _ = Win.close(handle) }
+    interactive_logon(handle)
+}
+
+priv fn permitted(handle: u64, logon: u64) -> bool needs { Win } {
+    let critical = 1i32
+    let level = 0u32
+    logon != 0 &&
+        Win.critical(handle, mut critical) != 0 && critical == 0 &&
+        Win.info(handle, PROTECTION_LEVEL_INFO, mut level, 4) != 0 && level == PROTECTION_NONE &&
+        interactive_logon(handle) == logon
+}
+
+priv fn inspect(mut row: model.Row, last: Option<WinReading>, elapsed: u64, cutoff: u64, logon: u64) -> Option<WinReading> needs { Win } {
+    let handle = Win.open(QUERY, 0, row.pid.to_u32())
+    if handle == 0 { return .None }
+    defer { let _ = Win.close(handle) }
+    let (born, exited, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+    if Win.times(handle, mut born, mut exited, mut kernel, mut user) == 0 ||
+        born == 0 || born > cutoff || exited != 0 { return .None }
+    let memory = ProcessMemory {}
+    if Win.memory(handle, mut memory, 72) != 0 { row.memory = memory.working_set }
+    row.stamp = born
+    row.cpu = cpu_share(last, born, kernel + user, elapsed)
+    // An advisory hint only. The action always repeats the policy on its own handle.
+    if row.pid > 4 && row.pid != Win.pid().to_u64() {
+        row.can_end = if last is .Some(r) && r.stamp == born { r.eligible } else { permitted(handle, logon) }
+    }
+    .Some(WinReading { stamp: born, ticks: kernel + user, eligible: row.can_end })
+}
+
+priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
+    let out = model.Source { name: "Windows" }
+    let memory = MemoryStatus {}
+    if Win.system_memory(mut memory) != 0 {
+        out.total = memory.total
+        out.available = memory.available
+    }
+    let (idle, kernel, user) = (0u64, 0u64, 0u64)
+    if Win.system_times(mut idle, mut kernel, mut user) == 0 {
+        out.error = "Unable to query Windows CPU time"
+        return out
+    }
+    // GetSystemTimes includes idle ticks in kernel time.
+    let total = kernel + user
+    let elapsed = if total > sampler.total && sampler.total > 0 { total - sampler.total } else { 0u64 }
+    if idle >= sampler.idle { out.cpu = share(elapsed - std.num.min(elapsed, idle - sampler.idle), elapsed) }
+    let cutoff = 0u64
+    Win.now(mut cutoff)
+    let snapshot = Win.snapshot(PROCESS_SNAPSHOT, 0)
+    if snapshot == std.u64.MAX {
+        out.error = "Unable to snapshot Windows processes"
+        return out
+    }
+    defer { let _ = Win.close(snapshot) }
+    let logon = current_logon()
+    let fresh: Map<u64, WinReading> = Map.with_capacity(sampler.previous.len())
+    let entry = ProcessEntry {}
+    let ok = Win.first(snapshot, mut entry)
+    while ok != 0 {
+        if entry.pid != 0 {
+            let count = for i in 0u64..260 { if entry.image[i] == 0 { break i } } else { 260u64 }
+            let name = std.utf16.utf16_to_utf8_lossy(entry.image[0..count])
+            let pid = entry.pid.to_u64()
+            let row = model.Row { name, pid, ppid: entry.parent.to_u64(), threads: entry.threads.to_u64() }
+            if inspect(mut row, sampler.previous.lookup(pid), elapsed, cutoff, logon) is .Some(reading) {
+                fresh.insert(pid, reading)
+            } else {
+                row.state = "Restricted"
+            }
+            out.rows.push(move row)
+        }
+        ok = Win.next(snapshot, mut entry)
+    }
+    if Win.last_error() != END_OF_LIST {
+        out.error = "Incomplete Windows process snapshot"
+        return out
+    }
+    // A vanished parent's PID can now denote a younger, unrelated process.
+    for i in 0..out.rows.len() {
+        let parent = out.rows[i].ppid
+        if parent == out.rows[i].pid || (out.rows[i].stamp != 0 &&
+            fresh.lookup(parent) is .Some(p) && p.stamp > out.rows[i].stamp) {
+            out.rows[i].ppid = 0
+        }
+    }
+    sampler.previous = move fresh
+    sampler.idle = idle
+    sampler.total = total
+    out
+}
+
+pub fn windows(mut sampler: WinSampler) -> model.Source needs { Win } {
+    if std.os.target() is .Windows {
+        sample(mut sampler)
+    } else {
+        model.Source { name: "Windows", error: "Requires Windows" }
+    }
+}
+
+priv fn end_checked(pid: u32, stamp: u64) -> str needs { Win } {
+    if pid == Win.pid() { return "Doppler cannot end itself" }
+    let handle = Win.open(QUERY | TERMINATE, 0, pid)
+    if handle == 0 { return "Access denied or the process has exited" }
+    defer { let _ = Win.close(handle) }
+    let (born, exited, kernel, user) = (0u64, 0u64, 0u64, 0u64)
+    if Win.times(handle, mut born, mut exited, mut kernel, mut user) == 0 || exited != 0 || born != stamp {
+        return "Process changed or exited. Refresh and try again."
+    }
+    if !permitted(handle, current_logon()) { return "Protected process or another logon session" }
+    if Win.terminate(.Some(Handle { address: handle }), 1) == 0 { return "Windows refused to end this process" }
+    ""
+}
+
+/// Empty text means Windows accepted the request. The creation time, policy
+/// checks and termination all refer to the same open process handle.
+pub fn end_windows(pid: u64, stamp: u64) -> str needs { Win } {
+    if pid <= 4 || pid > std.u32.MAX.to_u64() || stamp == 0 { return "Invalid or protected process" }
+    if std.os.target() is .Windows {
+        end_checked(pid.to_u32(), stamp)
+    } else {
+        "Requires Windows"
+    }
+}

@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv enum Job {
+    PollWsl
+    EndTask { distro: str, pid: u64, stamp: u64 }
+    Containers
+    Control { id: str, action: str }
+}
+priv enum Update {
+    Linux(Vec<model.Source>)
+    Ended(str)
+    Docker(model.Docker)
+    Controlled { action: str, output: str }
+}
+priv linear struct Pipe {
+    priv queue: std.sync.Channel<Job>
+    priv wsl: str
+    priv docker: str
+    priv out: std.sync.Sink<Update>
+}
+
+priv fn sample(move pipe: Pipe) needs { std.sys.Process } {
+    let Pipe { queue, out, wsl, docker } = move pipe
+    defer std.sync.Channel.release(move queue)
+    defer std.sync.Sink.release(move out)
+    while (try queue.recv()) is .Ok(job) {
+        let item: Update = match job {
+            .PollWsl => .Linux(host.wsl_sources(wsl))
+            .EndTask { distro, pid, stamp } => .Ended(host.end_wsl(wsl, distro, pid, stamp))
+            .Containers => .Docker(host.containers(docker))
+            .Control { id, action } => {
+                let output = host.container_call(docker, id, action)
+                .Controlled { action, output }
+            }
+        }
+        if out.send(move item) is .Err(_) { break }
+    }
+}
+
+priv fn notify(mut s: Screen, msg: str) needs { Win } {
+    s.notice = msg.clone()
+    s.expires = Win.clock() + 5500
+}
+
+priv fn pump(mut s: Screen, updates: std.sync.Channel<Update>, hwnd: u64) -> bool needs { Win } {
+    let changed = false
+    while updates.try_recv() is .Ok(update) {
+        changed = true
+        match update {
+            .Linux(rows) => {
+                s.wsl_busy = false
+                s.waiting = false
+                if s.prefs.wsl && !s.paused {
+                    s.sources.truncate(1)
+                    for source in move rows { s.sources.push(move source) }
+                    refresh(mut s)
+                }
+            }
+            .Ended(result) => {
+                notify(mut s, if result == "" { "Termination requested" } else { result })
+                s.last_linux = 0
+            }
+            .Docker(docker) => {
+                s.docker_busy = false
+                s.docker_loaded = true
+                s.docker = move docker
+            }
+            .Controlled { action, output } => {
+                s.controlling = false
+                if action == "logs" {
+                    let logs = if output == "" { "No output" } else { output }
+                    let _ = Win.alert(hwnd, wide(logs).view_of(), wide("Doppler  /  Container logs").view_of(), 0)
+                } else {
+                    notify(mut s, if output == "" { "Container updated" } else { output })
+                    s.last_docker = 0
+                }
+            }
+        }
+    }
+    changed
+}

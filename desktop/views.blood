@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn high_water(s: Screen, first: u64) -> f64 {
+    let high = 1.0
+    if s.history.len() > first+1 {
+        for k in first..first+2 {
+            for y in s.history[k] { high = std.num.max(y,high) }
+        }
+    }
+    high*1.1
+}
+
+priv fn chart(c: Canvas, s: Screen, idx: u64, title: str, main: str, detail: str, valid: bool) needs { Win } {
+    let left = main_x(c.w)
+    let w = (c.w-left-38)/2
+    let h = (c.h-145)/3
+    let x = left+(idx%2).to_i32()*(w+14)
+    let y = 76+(idx/2).to_i32()*(h+12)
+    let colors = [RED,ICE,MINT,LILAC,AMBER,ICE]
+    let id = if idx == 5 { 6u64 } else { idx }
+    let twin = idx >= 4
+    let peak = if twin { high_water(s,id) } else { 100.0 }
+    tile(c,x,y,w,h,9,PANEL)
+    dot(c,x+17,y+18,7,colors[idx])
+    label(c,x+32,y+8,w-50,26,title,1,SOFT,0)
+    if !valid {
+        label(c,x+17,y+36,w-32,29,main,1,MUTED,0)
+        return
+    }
+    let large = w > 384 && h >= 140
+    let size = if large { 3u64 } else { 4u64 }
+    let half = (w-34)/2
+    label(c,x+16,y+34,half,34,main,size,if twin { colors[idx] } else { PAPER },0)
+    label(c,x+18+half,y+36,half,32,detail,if twin { 1u64 } else { 6u64 },if twin { MINT } else { SOFT },2)
+    let ah = h-85
+    let aw = w-36
+    for i in 0i32..3 { fill(c,x+18,y+70+ah*i/2,aw,1,EDGE) }
+    for i in 1i32..6 { fill(c,x+18+aw*i/6,y+70,1,ah,0x22262e) }
+    trace(c,s,id,x+18,y+70,aw,ah,colors[idx],60,peak)
+    if twin { trace(c,s,id+1,x+18,y+70,aw,ah,MINT,60,peak) }
+}
+
+priv fn performance(c: Canvas, s: Screen) needs { Win } {
+    let win = s.sources[0]
+    let p = s.perf
+    chart(c,s,0,"Windows CPU","${num1(win.cpu)}%","${win.rows.len()} processes",true)
+    chart(c,s,1,"Physical memory","${num1(share(win))}%","${mem(used(win))} / ${mem(win.total)}",true)
+    let gi = guest_index(s)
+    if gi != 0 {
+        let src = s.sources[gi]
+        chart(c,s,2,"WSL 2 memory   /   ${src.name}",mem(used(src)),"${num1(src.cpu)}% CPU",true)
+    } else { chart(c,s,2,"WSL 2 memory",status_wsl(s),"",false) }
+    let gpu = if p.gpu >= 0.0 { "${num1(p.gpu)}%" } else { "Counter unavailable" }
+    chart(c,s,3,"GPU",gpu,"Busiest engine",p.gpu >= 0.0)
+    let disk = if p.disk_ok { "R  ${rate(p.disk_read)}" } else { "Counter unavailable" }
+    chart(c,s,4,"Disk   /   Read and write",disk,"W  ${rate(p.disk_write)}",p.disk_ok)
+    let net = if p.net_ok { "↓  ${rate(p.received)}" } else { "Counter unavailable" }
+    chart(c,s,5,"Network   /   All adapters",net,"↑  ${rate(p.sent)}",p.net_ok)
+    let x = main_x(c.w)
+    label(c,x,c.h-43,c.w-x-24,38,"Up to 60 samples    ·    WSL memory is included in Windows physical memory.",6,MUTED,0)
+}
+
+priv fn docker_count(h: i32) -> u64 { std.num.max(1i32,(h-136-FOOT)/46).to_u64() }
+
+priv fn containers_page(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-24
+    let n = s.docker.items.len()
+    let state = if s.controlling { "Waiting for Docker…" } else if s.docker_busy { "Updating…" }
+        else if s.paused { "Paused" } else { "Local Docker engine" }
+    if n > 0 && s.docker.error != "" { label(c,x,68,w-144,32,s.docker.error,0,AMBER,0) }
+    else { label(c,x,68,w-144,32,state,0,SOFT,0) }
+    button(c,mut hits,50,x+w-100,68,100,"Refresh",false,s.hovered)
+    if n == 0 {
+        let reason = if s.docker.error != "" { s.docker.error } else if s.docker_loaded { "No local containers" }
+            else if s.paused { "Resume monitoring to query Docker." } else { "Checking for Docker Desktop…" }
+        label(c,x,161,w,90,reason,0,SOFT,1)
+        return
+    }
+    let positions = [0i32,24,55,69,79,100]
+    let headings = ["Name","Image","Status","CPU","Memory"]
+    for i in 0u64..5 {
+        let a = x+w*positions[i]/100
+        label(c,a+5,104,w*(positions[i+1]-positions[i])/100-10,32,headings[i],2,SOFT,0)
+    }
+    fill(c,x,135,w,1,EDGE)
+    let selected_id = false
+    let running = false
+    for item in s.docker.items {
+        if item.id == s.container_id { selected_id = true; running = item.state == "running" }
+    }
+    let count = docker_count(c.h)
+    let start = std.num.min(s.offset,scroll_limit(s,c.h))
+    for k in start..std.num.min(n,start+count) {
+        let y = 136+(k-start).to_i32()*46
+        let r = s.docker.items[k]
+        let active = r.id == s.container_id
+        if active || s.hovered == k+1000 { tile(c,x,y,w,45,5,if active { 0x332427u32 } else { PANEL }) }
+        let fields = [r.name.clone(),r.image.clone(),r.state.clone(),r.cpu.clone(),r.memory.clone()]
+        for j in 0u64..5 {
+            let a = x+w*positions[j]/100
+            let col = if j == 2 && r.state == "running" { MINT } else if j == 0 { PAPER } else { SOFT }
+            label(c,a+5,y,w*(positions[j+1]-positions[j])/100-10,46,if fields[j] == "" { "—" } else { fields[j] },0,col,0)
+        }
+        target(mut hits,k+1000,x,y,w,46)
+        fill(c,x,y+45,w,1,EDGE)
+    }
+    scrollbar(c,s,mut hits,136,n,count)
+    let y = c.h-FOOT
+    fill(c,x,y,w,1,EDGE)
+    if selected_id && !s.controlling {
+        button(c,mut hits,52,x+w-216,y+13,105,"View logs",false,s.hovered)
+        button(c,mut hits,51,x+w-101,y+13,101,if running { "Stop" } else { "Start" },running,s.hovered)
+        label(c,x,y,w-228,FOOT,"Container   ${s.container_id}",6,MUTED,0)
+    } else { label(c,x,y,w,FOOT,"Select a container for actions and recent logs.",6,MUTED,0) }
+}
+
+priv fn prefs_page(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-24
+    let step = std.num.min(82i32,(c.h-132)/5)
+    let p = s.prefs
+    let heads = ["Refresh interval","Always on top","Minimize to tray","Monitor WSL 2","High memory alert"]
+    let details = ["Windows updates at this interval. WSL polls at most every two seconds.",
+        "Keep Doppler above other windows.",
+        "Click the notification area icon to restore the window.",
+        "Sample Linux processes in running distributions with doppler-probe.",
+        "Show a warning when Windows physical memory use reaches 90%."]
+    let values = [p.top,p.tray,p.wsl,p.alerts]
+    for i in 0u64..5 {
+        let y = 76+step*i.to_i32()
+        let dy = (step-48)/2
+        let width = if i == 0 { w-211 } else { w-88 }
+        label(c,x,y+dy,width,24,heads[i],1,PAPER,0)
+        label(c,x,y+dy+25,width,21,details[i],6,SOFT,0)
+        if i == 0 {
+            let seconds = [1u64,2,5]
+            for k in 0u64..3 {
+                button(c,mut hits,40+k,x+w-187+k.to_i32()*64,y+dy+8,59,"${seconds[k]} s",p.interval == seconds[k]*1000,s.hovered)
+            }
+        } else {
+            let active = values[i-1]
+            let a = x+w-48
+            let b = y+(step-26)/2
+            tile(c,a,b,48,26,13,if active { RED } else if s.hovered == 42+i { MUTED } else { 0x414653u32 })
+            dot(c,if active { a+26 } else { a+4 },b+4,18,if active { BG } else { PAPER })
+            target(mut hits,42+i,x,y,w,step)
+        }
+        fill(c,x,y+step-1,w,1,EDGE)
+    }
+    label(c,x,c.h-50,w,37,"Doppler  0.1.0    ·    Windows x64    ·    Built with Blood    ·    MIT",6,MUTED,0)
+}

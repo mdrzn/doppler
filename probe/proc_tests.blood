@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+namespace probe
+
+test "stat finds field 2 even when comm contains a closing parenthesis and newline" {
+    let line = "921 (build ) x\n(β)) S 11 1 1 0 -1 0 0 0 0 0 17 9 44 55 20 0 6 0 81001 10000 70 0"
+    let .Some(stat) = parse_stat(line) else { assert false; return }
+    assert stat.pid == 921 && stat.ppid == 11
+    assert stat.name == "build ) x (β)"
+    assert stat.state == "Sleeping"
+    assert stat.sample.ticks == 26 && stat.sample.stamp == 81001
+    assert stat.rss == 70 && stat.threads == 6
+}
+
+test "partial stat reads and overflowing tick sums are rejected" {
+    assert parse_stat("") is .None
+    assert parse_stat("12 (name) S 1") is .None
+    assert parse_stat("12 (name) S 1 1 1 0 -1 0 0 0 0 0 18446744073709551615 1 0 0 20 0 1 0 123 0 4") is .None
+}
+
+test "aggregate CPU counts steal but excludes duplicate guest fields" {
+    let .Some(raw) = parse_cpu("cpu  10 5 3 80 4 2 1 1 8 3\ncpu0 123") else { assert false; return }
+    assert raw.total == 106 && raw.idle == 84
+    assert parse_cpu("cpu0  10 5 3 80 4 2 1 1 8 3") is .None
+    assert parse_cpu("cpu  12 4") is .None
+    assert parse_cpu("cpu  18446744073709551615 1 0 0 0 0 0 0") is .None
+}
+
+test "process share uses all core ticks and rejects reused PIDs" {
+    let prev = Sample { stamp: 11, ticks: 200 }
+    assert process_cpu(prev, Sample { stamp: 11, ticks: 210 }, 40) == 25.0
+    assert process_cpu(prev, Sample { stamp: 12, ticks: 210 }, 40) == 0.0
+    assert process_cpu(prev, Sample { stamp: 11, ticks: 100 }, 40) == 0.0
+    assert process_cpu(prev, Sample { stamp: 11, ticks: 210 }, 0) == 0.0
+    assert process_cpu(prev, Sample { stamp: 11, ticks: 250 }, 40) == 100.0
+}
+
+test "meminfo distinguishes available from free and converts KiB to bytes" {
+    let input = "MemTotal:   2048 kB\nMemFree:   128 kB\nMemAvailable:  768 kB\n"
+    let .Some((total, available)) = memory(input) else { assert false; return }
+    assert total == 2097152 && available == 786432
+    assert memory("MemTotal: 1 kB\n") is .None
+    assert memory("MemTotal: 1 kB\nMemAvailable: 2 kB") is .None
+    assert memory("MemTotal: 18446744073709551615 kB\nMemAvailable: 0 kB") is .None
+}
+
+test "end requires uniform nonroot UIDs and both capability checks" {
+    let plain = "CapPrm:\t0000000000000000\nCapEff:\t0000000000000000\n"
+    let valid = "Uid:\t1000\t1000\t1000\t1000\n"
+    assert owner("$valid$plain") is .Some(1000)
+    assert owner("Uid: 0 0 0 0\n$plain") is .None
+    assert owner("Uid: 1000 0 1000 1000\n$plain") is .None
+    assert owner("Uid: 1000 1000 0 1000\n$plain") is .None
+    assert owner(valid) is .None
+    assert owner("${valid}CapPrm: 0000000000000001\nCapEff: 0000000000000000") is .None
+    assert owner("${valid}CapPrm: 0000000000000000\nCapEff: 0000000000000010") is .None
+}
+
+test "end excludes init, self, PID overflow, missing stamps and exited tasks" {
+    assert eligible(20, 42, 6, "Sleeping")
+    assert !eligible(1, 42, 6, "Running")
+    assert !eligible(42, 42, 6, "Running")
+    assert !eligible(20, 42, 0, "Sleeping")
+    assert !eligible(20, 42, 6, "Zombie")
+    assert !eligible(20, 42, 6, "Dead")
+    assert !eligible(std.u64.MAX, 42, 6, "Running")
+}
+
+test "Only the versioned Claude install directory identifies numeric process names" {
+    assert program_name("2.1.0", "/home/user/.local/share/claude/versions/2.1.0") == "claude"
+    assert program_name("2.1.0", "/tmp/versions/2.1.0") == "2.1.0"
+    assert program_name("2.1.0", "") == "2.1.0"
+}

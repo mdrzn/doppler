@@ -1,0 +1,18 @@
+Package {
+    name: "host"
+    deps: [Dep { name: "model" }]
+    ffi: Ffi {
+        symbols: [
+            "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW",
+            "OpenProcess", "CloseHandle", "GetLastError", "GetCurrentProcessId",
+            "GetProcessTimes", "GetSystemTimes", "GetSystemTimeAsFileTime",
+            "K32GetProcessMemoryInfo", "GlobalMemoryStatusEx",
+            "IsProcessCritical", "GetProcessInformation", "OpenProcessToken",
+            "GetTokenInformation", "TerminateProcess",
+            "PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData",
+            "PdhGetFormattedCounterValue", "PdhGetFormattedCounterArrayW", "PdhCloseQuery",
+            "WideCharToMultiByte"
+        ]
+        windows: Link { libs: ["kernel32", "advapi32", "pdh"] }
+    }
+}

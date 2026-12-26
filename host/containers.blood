@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+priv struct DockerFailure { priv message: str }
+
+// Keep the CLI on the local Windows engine, including when the user's
+// active Docker context points at a different machine.
+priv const ENGINE: str = "--host=npipe:////./pipe/docker_engine"
+priv const LIST_COLUMNS: str = "{{.ID}}|{{.Names}}|{{.Image}}|{{.State}}"
+priv const STATS_COLUMNS: str = "{{.ID}}|{{.CPUPerc}}|{{.MemUsage}}"
+priv const LIST_BYTES: u64 = 2 * 1024 * 1024
+priv const ACTION_BYTES: u64 = 256 * 1024
+
+priv fn docker_path(path: str) -> str fails { DockerFailure } {
+    let exe = path.replace("\\", "/")
+    let invalid = DockerFailure { message: "Set DOPPLER_DOCKER_EXE to the full local path of docker.exe." }
+    if exe.len() < 4 || exe.byte(1) != ':' || exe.byte(2) != '/' { fail invalid }
+    let drive = std.text.ascii_lower(exe.byte(0))
+    if drive < 'a' || drive > 'z' || !std.text.lower(exe).ends_with("/docker.exe") { fail invalid }
+    let parts = exe[3..exe.len()].clone().split("/")
+    for part in parts {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") { fail invalid }
+        for c in part.chars() {
+            if c < 32 || c == ':' || c == '"' || c == '<' || c == '>' || c == '|' || c == '*' || c == '?' {
+                fail invalid
+            }
+        }
+    }
+    exe.replace("/", "\\")
+}
+
+/// Resolve the executable once on the main thread. An empty path signals
+/// invalid configuration. Workers revalidate the path before spawning.
+pub fn docker_executable() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("DOPPLER_DOCKER_EXE") is .Some(path) { return docker_path(path) ?? "" }
+    let base = std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"
+    docker_path("$base/Docker/Docker/resources/bin/docker.exe") ?? ""
+}
+
+// Only full engine IDs can be acted upon. Names and short prefixes can
+// point at a different container between refreshes.
+priv fn docker_id(id: str) -> bool {
+    if id.len() != 64 { return false }
+    for c in id.chars() {
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') { return false }
+    }
+    true
+}
+
+priv fn docker_args(id: str, action: str) -> Vec<str> fails { DockerFailure } {
+    if !docker_id(id) { fail DockerFailure { message: "Expected a full Docker container ID." } }
+    match action {
+        "start" => ["container", "start", id.clone()],
+        "stop" => ["container", "stop", id.clone()],
+        "logs" => ["container", "logs", "--tail", "35", id.clone()],
+        _ => fail DockerFailure { message: "Unknown Docker action." },
+    }
+}
+
+// Drop embedded console controls before showing output in a Windows dialog.
+// Limit the visible suffix separately from the subprocess capture limit.
+priv fn docker_text(raw: str) -> str {
+    let text = ""
+    let escape = 0u8
+    for c in raw.chars() {
+        if escape == 1 {
+            escape = if c == '[' { 2u8 } else { 0u8 }
+            continue
+        }
+        if escape == 2 {
+            if c >= 64 && c <= 126 { escape = 0 }
+            continue
+        }
+        if c == 27 { escape = 1; continue }
+        if c == '\n' || c == '\t' || (c >= 32 && c != 127) { text.push_scalar(c) }
+    }
+    text.trim()
+}
+
+priv fn docker_error(stderr: [u8]) -> str {
+    let raw = docker_text(std.text.from_utf8_lossy(stderr))
+    for line in raw.lines() {
+        let s = line.trim()
+        if s.is_empty() { continue }
+        if s.len() > 320 { return "${s[0..s.floor_char_boundary(317)]}..." }
+        return s
+    }
+    "Docker did not complete the request. Check that the local engine is running."
+}
+
+priv fn docker_run(exe: str, args: Vec<str>, limit: u64, budget: u64)
+    -> std.sys.BytesOutput needs { std.sys.Process } fails { DockerFailure } {
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, ENGINE)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    std.sys.timeout(mut cmd, budget)
+    let out = try { std.sys.run_bytes(cmd, limit)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail DockerFailure {
+            message: "Docker CLI not found. Set DOPPLER_DOCKER_EXE if Docker is installed elsewhere."
+        },
+        std.sys.IoError { kind, .. } => fail DockerFailure { message: "Cannot run docker.exe: ${kind.message()}" },
+    }
+    if out.timed_out { fail DockerFailure { message: "Docker timed out. Refresh to check the current state." } }
+    if out.truncated { fail DockerFailure { message: "Docker output exceeded the capture limit." } }
+    if !(out.status is .Code { code: 0 }) { fail DockerFailure { message: docker_error(out.stderr) } }
+    out
+}
+
+priv fn docker_inventory(text: str) -> Vec<model.Container> fails { DockerFailure } {
+    let items: Vec<model.Container> = []
+    for line in text.lines() {
+        if line.is_empty() { continue }
+        let fields = line.split("|")
+        if fields.len() != 4 || !docker_id(fields[0]) || fields[1].is_empty() || fields[3].is_empty() {
+            fail DockerFailure { message: "Docker returned an invalid container listing." }
+        }
+        items.push(model.Container {
+            id: fields[0].clone(), name: fields[1].clone(), image: fields[2].clone(), state: fields[3].clone(),
+        })
+    }
+    items
+}
+
+// A container can disappear between the two CLI calls. Match only by ID.
+priv fn docker_metrics(mut items: Vec<model.Container>, text: str) {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..items.len() { by_id.insert(items[i].id.clone(), i) }
+    for line in text.lines() {
+        let fields = line.split("|")
+        if fields.len() != 3 { continue }
+        let .Some(i) = by_id.lookup(fields[0]) else { continue }
+        items[i].cpu = fields[1].trim()
+        items[i].memory = fields[2].trim()
+    }
+}
+
+priv fn docker_collect(exe: str) -> model.Docker needs { std.sys.Process } fails { DockerFailure } {
+    let args: Vec<str> = ["container", "ls", "--all", "--no-trunc", "--format", LIST_COLUMNS]
+    let listing = docker_run(exe, args, LIST_BYTES, 2_500_000_000)?
+    let items = docker_inventory(std.text.from_utf8_lossy(listing.stdout))?
+    for item in items {
+        if item.state != "running" { continue }
+        let query: Vec<str> = ["container", "stats", "--no-stream", "--no-trunc", "--format", STATS_COLUMNS]
+        let stats = try { docker_run(exe, query, LIST_BYTES, 4_000_000_000)? } catch {
+            DockerFailure { message } => return model.Docker { items, error: "Stats unavailable. $message" },
+        }
+        docker_metrics(mut items, std.text.from_utf8_lossy(stats.stdout))
+        break
+    }
+    model.Docker { items }
+}
+
+/// List local Docker containers and obtain a single stats sample if needed.
+/// Only the selected columns are requested, excluding command lines and labels.
+pub fn containers(exe: str) -> model.Docker needs { std.sys.Process } {
+    try { docker_collect(docker_path(exe)?)? } catch {
+        DockerFailure { message } => model.Docker { error: message },
+    }
+}
+
+priv fn docker_logs(stdout: [u8], stderr: [u8]) -> str {
+    let out = std.text.from_utf8_lossy(stdout)
+    let err = std.text.from_utf8_lossy(stderr)
+    let log = docker_text("$out\n$err")
+    if log.is_empty() { return "No recent log entries." }
+    if log.len() <= 8192 { return log }
+    let start = log.floor_char_boundary(log.len() - 8180)
+    "...\n${log[start..log.len()]}"
+}
+
+/// Request a start or stop, or display recent logs for the selected ID.
+/// State changes return an empty string on success. No shell is involved.
+pub fn container_call(exe: str, id: str, action: str) -> str needs { std.sys.Process } {
+    try {
+        let args = docker_args(id, action)?
+        let budget = if action == "stop" { 15_000_000_000u64 } else { 5_000_000_000u64 }
+        let result = docker_run(docker_path(exe)?, args, ACTION_BYTES, budget)?
+        if action == "logs" { return docker_logs(result.stdout, result.stderr) }
+        ""
+    } catch {
+        DockerFailure { message } => message,
+    }
+}

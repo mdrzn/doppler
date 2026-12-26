@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+@repr(C)
+@derive(Copy)
+priv struct Box { priv l: i32 = 0, priv t: i32 = 0, priv r: i32 = 0, priv b: i32 = 0 }
+
+@repr(C)
+@derive(Copy)
+priv struct Msg {
+    priv hwnd: u64 = 0
+    priv kind: u32 = 0
+    priv pad: u32 = 0
+    priv wp: u64 = 0
+    priv lp: u64 = 0
+    priv time: u32 = 0
+    priv x: i32 = 0
+    priv y: i32 = 0
+    priv reserved: u32 = 0
+}
+
+@repr(C)
+priv struct WndClass {
+    priv style: u32 = 3
+    priv callback: u64
+    priv extra: u64 = 0
+    priv instance: u64
+    priv icon: u64 = 0
+    priv cursor: u64
+    priv background: u64 = 0
+    priv menu: u64 = 0
+    priv name: u64
+}
+
+priv shareable extern service Win {
+    @c_symbol("doppler_proc") fn proc_addr() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+    fn instance(name: u64) -> u64 = "GetModuleHandleW";
+    fn cursor(inst: u64, id: u64) -> u64 = "LoadCursorW";
+    fn icon(inst: u64, id: u64) -> u64 = "LoadIconW";
+    fn class_icon(hwnd: u64, index: i32) -> u64 = "GetClassLongPtrW";
+    fn shell(op: u32, n: NotifyIcon) -> i32 = "Shell_NotifyIconW";
+    fn capture(hwnd: u64) -> u64 = "SetCapture";
+    fn uncapture() -> i32 = "ReleaseCapture";
+    fn register(w: WndClass) -> u16 = "RegisterClassW";
+    fn address(@ptr mut dst: [u16], @ptr src: [u16], n: i32) -> u64 = "lstrcpynW";
+    fn create(ex: u32, class_id: u64, @ptr title: [u16], style: u32, x: i32, y: i32, width: i32, height: i32, parent: u64, menu: u64, inst: u64, arg: u64) -> u64 = "CreateWindowExW";
+    fn show(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+    fn close(hwnd: u64) -> i32 = "DestroyWindow";
+    fn focus(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn size(hwnd: u64, mut bounds: Box) -> i32 = "GetClientRect";
+    fn metric(id: i32) -> i32 = "GetSystemMetrics";
+    fn get(mut m: Msg, hwnd: u64, from_id: u32, to_id: u32) -> i32 = "GetMessageW";
+    fn translate(m: Msg) -> i32 = "TranslateMessage";
+    fn dispatch(m: Msg) -> u64 = "DispatchMessageW";
+    fn default_proc(hwnd: u64, kind: u32, wp: u64, lp: u64) -> u64 = "DefWindowProcW";
+    fn quit(code: i32) = "PostQuitMessage";
+    fn post(hwnd: u64, kind: u32, wp: u64, lp: u64) -> i32 = "PostMessageW";
+    fn timer(hwnd: u64, id: u64, ms: u32, proc: u64) -> u64 = "SetTimer";
+    fn minimized(hwnd: u64) -> i32 = "IsIconic";
+    fn visible(hwnd: u64) -> i32 = "IsWindowVisible";
+    fn top(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn check_key(key: i32) -> i16 = "GetKeyState";
+    fn dpi_mode(ctx: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow";
+    fn sys_dpi() -> u32 = "GetDpiForSystem";
+    fn clock() -> u64 = "GetTickCount64";
+    fn sleep_ms(ms: u32) = "Sleep";
+    fn attr(hwnd: u64, key: u32, value: Word, size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn alert(hwnd: u64, @ptr text: [u16], @ptr title: [u16], flags: u32) -> i32 = "MessageBoxW";
+    fn validate(hwnd: u64, rect: u64) -> i32 = "ValidateRect";
+    fn get_dc(hwnd: u64) -> u64 = "GetDC";
+    fn release(hwnd: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn create_dc(dc: u64) -> u64 = "CreateCompatibleDC";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap";
+    fn blit(dest: u64, x: i32, y: i32, w: i32, h: i32, src: u64, sx: i32, sy: i32, op: u32) -> i32 = "BitBlt";
+    fn stock(i: i32) -> u64 = "GetStockObject";
+    fn select(dc: u64, obj: u64) -> u64 = "SelectObject";
+    fn delete(obj: u64) -> i32 = "DeleteObject";
+    fn brush(dc: u64, color: u32) -> u32 = "SetDCBrushColor";
+    fn fill(dc: u64, rect: Box, brush: u64) -> i32 = "FillRect";
+    fn rounded(dc: u64, x: i32, y: i32, r: i32, b: i32, rx: i32, ry: i32) -> i32 = "RoundRect";
+    fn ellipse(dc: u64, x: i32, y: i32, r: i32, b: i32) -> i32 = "Ellipse";
+    fn pen(style: i32, width: i32, color: u32) -> u64 = "CreatePen";
+    fn to(dc: u64, x: i32, y: i32, old: u64) -> i32 = "MoveToEx";
+    fn line(dc: u64, x: i32, y: i32) -> i32 = "LineTo";
+    fn font(height: i32, width: i32, esc: i32, orient: i32, weight: i32, it: u32, ud: u32, st: u32, charset: u32, op: u32, cp: u32, quality: u32, family: u32, @ptr name: [u16]) -> u64 = "CreateFontW";
+    fn bg(dc: u64, mode: i32) -> i32 = "SetBkMode";
+    fn ink(dc: u64, color: u32) -> u32 = "SetTextColor";
+    fn text(dc: u64, @ptr content: [u16], n: i32, mut rect: Box, flags: u32) -> i32 = "DrawTextW";
+}
+@repr(C)
+@derive(Copy)
+priv struct Word { priv value: u32 }
+
+priv fn wide(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0u16)
+    v
+}
+
+@c_fn("doppler_proc")
+pub fn doppler_proc(hwnd: u64, kind: u32, wp: u64, lp: u64) -> u64 {
+    provide { Win } {
+        if kind == 2 { Win.quit(0); return 0 }
+        if kind == 20 { return 1 }
+        if kind == 0x8001 && (lp == 0x202 || lp == 0x205 || lp == 0x203) {
+            let _ = Win.post(hwnd,0x8002,0,0)
+            return 0
+        }
+        Win.default_proc(hwnd, kind, wp, lp)
+    }
+}
+
+priv fn open_window() -> u64 needs { Win } {
+    let _ = Win.dpi_mode(-4)
+    let instance = Win.instance(0)
+    let buf: [u16; 64] = [0u16; 64]
+    let name = Win.address(mut buf[0..64], wide("DopplerWindow").view_of(), 64)
+    let wc = WndClass { callback: Win.proc_addr().raw(), instance, cursor: Win.cursor(0, 32512), icon: Win.icon(instance, 1), name }
+    let id = Win.register(wc)
+    if id == 0 { return 0 }
+    let scale = Win.sys_dpi().to_i32()
+    let w = std.num.min(1190 * scale / 96, Win.metric(0) - 48)
+    let h = std.num.min(780 * scale / 96, Win.metric(1) - 96)
+    let hwnd = Win.create(0, id.to_u64(), wide("Doppler").view_of(), 0x00cf0000, (Win.metric(0)-w)/2, (Win.metric(1)-h)/2, w, h, 0, 0, instance, 0)
+    let _ = Win.attr(hwnd, 20, Word { value: 1 }, 4)
+    let _ = Win.attr(hwnd, 35, Word { value: 0x001d1714 }, 4)
+    hwnd
+}

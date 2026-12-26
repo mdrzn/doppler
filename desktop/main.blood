@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+@derive(std.Json)
+priv struct Snapshot {
+    priv sources: Vec<model.Source>
+    priv performance: model.Perf
+}
+
+priv fn output() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Win, host.Win, host.Pdh } {
+    let win = host.WinSampler {}
+    let pdh = host.Counters.new()
+    defer host.release_perf(mut pdh)
+    let _ = host.perf(mut pdh)
+    let _ = host.windows(mut win)
+    let now = Win.clock()
+    let linux = host.wsl_sources(host.wsl_executable())
+    if Win.clock() - now < 150 { Win.sleep_ms(150) }
+    let sources: Vec<model.Source> = [host.windows(mut win)]
+    for guest in move linux { sources.push(move guest) }
+    let data = std.json.encode(Snapshot { sources, performance: host.perf(mut pdh) })
+    let .Ok(_) = try std.sys.Stdio.write_out("$data\n") else { return 1 }
+    0
+}
+
+priv fn gui(hwnd: u64) -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Fs, Win, host.Win, host.Pdh } {
+    let queue = std.sync.Channel.new<Job>(8)
+    let jobs = queue.sink()
+    defer std.sync.Sink.release(move jobs)
+    let updates = std.sync.Channel.new<Update>(8)
+    defer std.sync.Channel.release(move updates)
+    let args = Pipe { queue: move queue, out: updates.sink(), wsl: host.wsl_executable(), docker: host.docker_executable() }
+    match std.sys.Thread.spawn(move args, { move input => sample(move input) }) {
+        .Ok(handle) => {
+            let code = run_ui(hwnd, jobs, updates)
+            jobs.close()
+            updates.close()
+            std.sys.Thread.join(move handle)
+            code
+        }
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let Pipe { queue: q, out: o, .. } = move arg
+            std.sync.Channel.release(move q)
+            std.sync.Sink.release(move o)
+            let _ = Win.alert(hwnd, wide("Could not start the monitoring thread.").view_of(), wide("Doppler").view_of(), 16)
+            3
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, Win, host.Win, host.Pdh } {
+        let args = std.os.args()
+        if args.len() > 0 {
+            if args.len() == 1 && args[0] == "--json" { return output() }
+            if args.len() == 1 && args[0] == "--version" {
+                let .Ok(_) = try std.sys.Stdio.write_out("Doppler 0.1.0\n") else { return 1 }
+                return 0
+            }
+            let .Ok(_) = try std.sys.Stdio.write_out("Usage: Doppler.exe [--json | --help | --version]\n") else { return 1 }
+            if args.len() == 1 && args[0] == "--help" { return 0 }
+            return 1
+        }
+        let hwnd = open_window()
+        if hwnd == 0 { return 2 }
+        gui(hwnd)
+    }
+}

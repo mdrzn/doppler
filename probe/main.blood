@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: MIT
+namespace probe
+
+// Linux x86-64 and arm64 use the same pidfd syscall numbers. Using libc's
+// syscall entry point keeps compatibility with pre-glibc-2.36 distributions.
+priv extern service Linux {
+    fn pid() -> i32 = "getpid"
+    fn page_size() -> i32 = "getpagesize"
+    fn pidfd(op: i64, ...id: i64, value: i64, info: i64, flags: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn close(fd: i32) -> i32 = "close"
+}
+
+priv const PIDFD_OPEN: i64 = 434
+priv const PIDFD_SEND_SIGNAL: i64 = 424
+priv const SIGTERM: i64 = 15
+
+priv struct Problem { priv why: str }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else { return "" }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// Cache only during this invocation, including misses for shared ancestors.
+// Only the repository's final directory name leaves the probe.
+priv fn project(cwd: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
+    if !cwd.starts_with("/") || cwd.ends_with(" (deleted)") { return "" }
+    let dir = cwd.clone()
+    let walked: Vec<str> = []
+    let result = ""
+    while dir != "/" && !dir.is_empty() {
+        if cache.lookup(dir) is .Some(found) {
+            result = found
+            break
+        }
+        walked.push(dir.clone())
+        let .Ok(info) = try std.sys.Fs.stat("$dir/.git") else {
+            dir = std.path.parent(dir) ?? ""
+            continue
+        }
+        if info.kind is .Dir || info.kind is .File {
+            result = label(std.path.file_name(dir) ?? "")
+            break
+        }
+        dir = std.path.parent(dir) ?? ""
+    }
+    for path in walked { cache.insert(path.clone(), result.clone()) }
+    result
+}
+
+priv fn scan() -> Vec<Entry> needs { std.sys.Fs } fails { Problem } {
+    let .Ok(list) = try std.sys.Fs.list("/proc") else {
+        fail Problem { why: "Cannot list Linux processes in /proc" }
+    }
+    let entries = Vec.with_capacity<Entry>(list.len())
+    for item in list {
+        let pid = std.num.parse_u64(item.name) ?? continue
+        // An exit or denied read between listing and opening is routine.
+        let .Some(stat) = parse_stat(read("/proc/$pid/stat")) else { continue }
+        if stat.pid == pid { entries.push(stat) }
+    }
+    entries
+}
+
+priv fn eligible(pid: u64, self_pid: u64, stamp: u64, state: str) -> bool {
+    pid > 1 && pid <= std.i32.MAX.to_u64() && pid != self_pid
+        && stamp > 0 && state != "Zombie" && state != "Dead"
+}
+
+priv fn own_uid(self_pid: u64) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(me) = parse_stat(read("/proc/self/stat")) else { return .None }
+    // A procfs mounted for another PID namespace cannot identify our peers.
+    if me.pid != self_pid { return .None }
+    owner(read("/proc/self/status"))
+}
+
+priv fn same_user(uid: Option<u64>, pid: u64) -> bool needs { std.sys.Fs } {
+    let .Some(expected) = uid else { return false }
+    let .Some(actual) = owner(read("/proc/$pid/status")) else { return false }
+    expected == actual
+}
+
+priv fn system_cpu() -> Cpu needs { std.sys.Fs } fails { Problem } {
+    let .Some(cpu) = parse_cpu(read("/proc/stat")) else {
+        fail Problem { why: "Cannot read aggregate CPU counters in /proc/stat" }
+    }
+    cpu
+}
+
+// Some installations run an executable named after the installed version.
+// A numeric process name alone is not enough to classify it as an agent.
+priv fn program_name(name: str, exe: str) -> str {
+    if name.contains(".") && exe.ends_with("/claude/versions/$name") {
+        for c in name.chars() { if c != '.' && (c < '0' || c > '9') { return name.clone() } }
+        return "claude"
+    }
+    name.clone()
+}
+
+priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fails { Problem } {
+    let self_pid = Linux.pid().to_u64()
+    let uid = own_uid(self_pid)
+    let page_size = Linux.page_size()
+    if page_size <= 0 { fail Problem { why: "Invalid Linux page size" } }
+    let before = system_cpu()?
+    let old: Map<u64, Sample> = Map.new()
+    for entry in scan()? { old.insert(entry.pid, entry.sample) }
+    std.sys.Clock.sleep(std.time.millis(150))
+    let after = system_cpu()?
+    let entries = scan()?
+    let .Some((total, available)) = memory(read("/proc/meminfo")) else {
+        fail Problem { why: "Cannot read Linux memory counters in /proc/meminfo" }
+    }
+    let elapsed = delta(before.total, after.total)
+    let busy = delta(delta(before.idle, after.idle), elapsed)
+    let projects: Map<str, str> = Map.new()
+    let rows = Vec.with_capacity<model.Row>(entries.len())
+    for e in entries {
+        if e.pid == self_pid { continue }
+        let pid = e.pid
+        let stamp = e.sample.stamp
+        let cpu = match old.lookup(pid) {
+            .Some(prev) => process_cpu(prev, e.sample, elapsed),
+            .None => 0.0,
+        }
+        let can_end = eligible(pid, self_pid, stamp, e.state) && same_user(uid, pid)
+        let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? ""
+        let repo = project(cwd, mut projects)
+        let rss = if e.rss <= std.u64.MAX / page_size.to_u64() { e.rss * page_size.to_u64() } else { 0u64 }
+        let exe = if e.name.contains(".") { std.sys.Fs.read_link("/proc/$pid/exe") ?? "" } else { "" }
+        rows.push(model.Row {
+            name: program_name(e.name, exe), pid, ppid: e.ppid, stamp, cpu, memory: rss,
+            project: repo, threads: e.threads, state: e.state.clone(), can_end,
+        })
+    }
+    model.Source { name: "Linux", rows, cpu: percent(busy, elapsed), total, available }
+}
+
+priv fn release(fd: i64) needs { Linux } { let _ = Linux.close(fd.to_i32()) }
+
+// Never signal by bare PID. Open a kernel reference first, then recheck the
+// displayed birth tick and credentials. If the task exits, a replacement
+// with the same numeric PID cannot receive this signal.
+priv fn end_process(pid: u64, stamp: u64) needs { std.sys.Fs, Linux } fails { Problem } {
+    let self_pid = Linux.pid().to_u64()
+    if !eligible(pid, self_pid, stamp, "") {
+        fail Problem { why: "Protected process or invalid PID or start tick" }
+    }
+    let uid = own_uid(self_pid)
+    if uid is .None { fail Problem { why: "Run as an unprivileged user in this PID namespace" } }
+    let .Ok(fd) = try Linux.pidfd(PIDFD_OPEN, pid.to_i64(), 0, 0, 0) else {
+        fail Problem { why: "Process exited or pidfd_open is unavailable" }
+    }
+    defer release(fd)
+    let .Some(current) = parse_stat(read("/proc/$pid/stat")) else {
+        fail Problem { why: "Process is no longer visible" }
+    }
+    if current.pid != pid || current.sample.stamp != stamp {
+        fail Problem { why: "Process identity has changed. Refresh the list" }
+    }
+    if !eligible(pid, self_pid, stamp, current.state) || !same_user(uid, pid) {
+        fail Problem { why: "Only a live unprivileged process owned by your user can be ended" }
+    }
+    let .Ok(_) = try Linux.pidfd(PIDFD_SEND_SIGNAL, fd, SIGTERM, 0, 0) else {
+        fail Problem { why: "Linux refused SIGTERM or the process exited" }
+    }
+}
+
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Linux } fails { Problem } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--once" {
+        let data = std.json.encode(snapshot()?)
+        let .Ok(_) = try std.sys.Stdio.write_out("$data\n") else {
+            fail Problem { why: "Cannot write the Linux snapshot" }
+        }
+        return
+    }
+    if args.len() == 3 && args[0] == "--end" {
+        let pid = std.num.parse_u64(args[1]) ?? 0
+        let stamp = std.num.parse_u64(args[2]) ?? 0
+        end_process(pid, stamp)?
+        return
+    }
+    fail Problem { why: "Usage: doppler-probe --once | --end PID START_TICK" }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, Linux } {
+        try {
+            run()?
+            0
+        } catch {
+            Problem { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            },
+        }
+    }
+}

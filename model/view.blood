@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+/// Source index is part of process identity. Windows and each WSL distribution
+/// have separate PID spaces, and any of them may recycle a PID between polls.
+@derive(Copy)
+pub struct Item {
+    pub source: u64
+    pub index: u64
+    pub depth: u64 = 0
+}
+
+pub struct Query {
+    pub scope: u64 = 0
+    pub origin: str = ""
+    pub order: u64 = 3
+    pub reverse: bool = true
+    pub text: str = ""
+    pub agents: bool = false
+    pub tree: bool = false
+}
+
+pub fn agent_name(s: str) -> bool {
+    let n = std.text.ascii_lower_str(s)
+    for a in ["codex", "claude", "opencode", "aider", "gemini", "copilot", "cursor-agent", "goose"] {
+        if n == a || n == "$a.exe" { return true }
+    }
+    false
+}
+
+priv fn cmp_rows(a: Row, b: Row, sa: str, sb: str, order: u64) -> std.Ordering {
+    if order == 0 { return a.name.cmp(b.name) }
+    if order == 1 { return sa.cmp(sb) }
+    if order == 2 {
+        if a.cpu < b.cpu { return .Less }
+        if a.cpu > b.cpu { return .Greater }
+        return .Equal
+    }
+    if order == 3 { return a.memory.cmp(b.memory) }
+    if order == 4 { return a.pid.cmp(b.pid) }
+    if order == 5 { return a.threads.cmp(b.threads) }
+    a.project.cmp(b.project)
+}
+
+priv fn matches(row: Row, source: str, text: str) -> bool {
+    text == "" || std.text.ascii_lower_str(row.name).contains(text) || std.text.ascii_lower_str(source).contains(text)
+        || "${row.pid}".contains(text) || std.text.ascii_lower_str(row.project).contains(text)
+}
+
+priv fn build_tree(sources: Vec<Source>, items: Vec<Item>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for si in 0..sources.len() {
+        let rows = sources[si].rows
+        let by_id = Map.new<u64, u64>()
+        let children = Map.new<u64, Vec<u64>>()
+        let roots: Vec<u64> = []
+        for it in items {
+            if it.source == si { by_id.insert(rows[it.index].pid, it.index) }
+        }
+        for it in items {
+            if it.source != si { continue }
+            let row = rows[it.index]
+            if row.ppid != row.pid && by_id.get_view(row.ppid) is .Some(parent)
+                && (row.stamp == 0 || rows[parent].stamp <= row.stamp) {
+                children.push_entry<u64, u64>(row.ppid, it.index)
+            } else { roots.push(it.index) }
+        }
+        let visited = Set.new<u64>()
+        let stack: Vec<Item> = []
+        for j in 0..roots.len() { stack.push(Item { source: si, index: roots[roots.len()-1-j] }) }
+        while (try stack.pop()) is .Ok(it) {
+            if !visited.insert(it.index) { continue }
+            out.push(it)
+            if children.get_view(rows[it.index].pid) is .Some(kids) {
+                for j in 0..kids.len() {
+                    stack.push(Item { source: si, index: kids[kids.len()-1-j], depth: it.depth+1 })
+                }
+            }
+        }
+        for it in items { if it.source == si && !visited.contains(it.index) { out.push(it) } }
+    }
+    out
+}
+
+/// The process list stays flat during text searches so a missing parent
+/// cannot hide a valid result. Sort siblings before assembling the tree.
+pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let text = std.text.ascii_lower_str(q.text.trim())
+    for i in 0..sources.len() {
+        if (q.scope == 1 && i != 0) || (q.scope == 2 && i == 0) { continue }
+        let source = sources[i]
+        if !q.origin.is_empty() && source.name != q.origin { continue }
+        let included = Set.new<u64>()
+        if q.agents {
+            let kids = Map.new<u64, Vec<u64>>()
+            let pending: Vec<u64> = []
+            let births = Map.new<u64,u64>()
+            for row in source.rows { births.insert(row.pid,row.stamp) }
+            for row in source.rows {
+                if agent_name(row.name) { pending.push(row.pid) }
+                if row.ppid == row.pid { continue }
+                if row.stamp != 0 && births.lookup(row.ppid) is .Some(parent) && parent > row.stamp { continue }
+                kids.push_entry<u64, u64>(row.ppid, row.pid)
+            }
+            while (try pending.pop()) is .Ok(pid) {
+                if !included.insert(pid) { continue }
+                if kids.get_view(pid) is .Some(child) { for id in child { pending.push(id) } }
+            }
+        }
+        for j in 0..source.rows.len() {
+            let row = source.rows[j]
+            if q.agents && !included.contains(row.pid) { continue }
+            if matches(row, source.name, text) { items.push(Item { source: i, index: j }) }
+        }
+    }
+    items.sort_by(|a: Item, b: Item| -> std.Ordering {
+        let aa = sources[a.source]
+        let bb = sources[b.source]
+        let ra = aa.rows[a.index]
+        let rb = bb.rows[b.index]
+        let order = cmp_rows(ra, rb, aa.name, bb.name, q.order)
+        if order is .Equal {
+            if a.source != b.source { a.source.cmp(b.source) } else { ra.pid.cmp(rb.pid) }
+        } else if q.reverse {
+            if order is .Less { .Greater } else { .Less }
+        } else { order }
+    })
+    if q.tree && text.is_empty() { return build_tree(sources, items) }
+    items
+}

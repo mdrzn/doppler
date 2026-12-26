@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn test_screen() -> Screen {
+    let v = Screen {}
+    for name in ["Windows","Ubuntu","Debian"] {
+        v.sources.push(model.Source {
+            name: name.clone(),
+            rows: [model.Row { name: "node", pid: 7, stamp: 40 }],
+            available: 30, total: 40
+        })
+    }
+    refresh(mut v)
+    v
+}
+
+test "Selection distinguishes identical process identifiers by environment and stamp" {
+    let s = test_screen()
+    s.picked = .Some(pick(s,s.items[1]))
+    assert !selected(s,s.items[0]) && selected(s,s.items[1]) && !selected(s,s.items[2])
+    s.sources[1].rows[0].stamp += 1
+    refresh(mut s)
+    assert s.picked is .None
+}
+
+test "Selection survives a new sort order and clears after a distribution exits" {
+    let s = test_screen()
+    s.picked = .Some(pick(s,s.items[2]))
+    s.sources[2].rows[0].memory = 100
+    refresh(mut s)
+    assert selected(s,s.items[0])
+    s.sources.truncate(2)
+    refresh(mut s)
+    assert s.picked is .None
+}
+
+test "Search handles UTF-16 surrogate pairs, backspace and clearing filters" {
+    let s = test_screen()
+    s.search = true
+    type_code(mut s,0xd83c)
+    type_code(mut s,0xdf10)
+    assert s.query.text == "🌐" && s.items.len() == 0
+    type_code(mut s,8)
+    assert s.query.text == "" && s.items.len() == 3
+    filter(mut s,2,"Ubuntu")
+    assert s.items.len() == 1 && s.items[0].source == 1
+    toggle_page(mut s,0)
+    assert s.items.len() == 3
+}
+
+test "History is bounded and does not invent a zero for missing data" {
+    let s = test_screen()
+    assert share(s.sources[0]) == 25.0
+    for i in 0u64..72 {
+        s.sources[0].cpu = i.to_f64()
+        record(mut s)
+    }
+    assert s.history[0].len() == 60
+    assert s.history[0][0] == 12.0 && s.history[0][59] == 71.0
+    assert s.history[3].is_empty() && s.history[7].is_empty()
+    s.sources.truncate(1)
+    record(mut s)
+    assert s.history[2].is_empty()
+}
+
+test "Keyboard navigation stays within the list and hit testing respects overlays" {
+    let s = test_screen()
+    navigate(mut s,35,480)
+    assert selected(s,s.items[2])
+    navigate(mut s,33,480)
+    assert selected(s,s.items[0])
+    let hits: Vec<Hit> = []
+    target(mut hits,1,100,100,120,40)
+    target(mut hits,2,200,100,20,40)
+    assert locate(hits,200,100) == 2
+    assert locate(hits,199,139) == 1
+    assert locate(hits,220,140) == 0
+}
+
+test "A failing guest does not hide another distribution's memory" {
+    let s = test_screen()
+    s.sources[1].error = "incompatible"
+    assert guest_index(s) == 2
+    s.sources[2].total = 0
+    assert guest_index(s) == 0
+}
