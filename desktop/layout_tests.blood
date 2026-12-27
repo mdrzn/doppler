@@ -8,6 +8,19 @@ priv fn center_works(hits: Vec<Hit>, id: u64) -> bool {
     false
 }
 
+// A hosted runner can cap overlapped windows at the virtual desktop size.
+// Keep the native window for normal sizes. For larger layouts use a hidden
+// borderless popup so Windows does not apply the monitor's tracking limit.
+priv fn size_layout_window(hwnd: u64, w: i32, h: i32) -> bool needs { Win } {
+    let b = Box {}
+    if Win.top(hwnd,0,0,0,w+25,h+14,22) == 0 || Win.size(hwnd,mut b) == 0 { return false }
+    if b.r >= w && b.b >= h { return true }
+    let _ = Win.set_buffer(hwnd,-16,0x80000000) // GWL_STYLE, WS_POPUP
+    // Recalculate the non-client area after changing the window style.
+    if Win.top(hwnd,0,0,0,w,h,0x36) == 0 || Win.size(hwnd,mut b) == 0 { return false }
+    b.r == w && b.b == h && Win.visible(hwnd) == 0
+}
+
 @target(os: "windows")
 test "A hidden window renders process, inspector, menu and chart controls at different widths" {
     provide { Win, FrameApi, IconApi } {
@@ -33,7 +46,7 @@ test "A hidden window renders process, inspector, menu and chart controls at dif
         let dpi = Win.dpi(hwnd).to_i32()
         for width in [580i32,770,1090,1280,1810,2870] {
             let height = if width < 600 { 490i32 } else { 776i32 }
-            assert Win.top(hwnd,0,0,0,width*dpi/96+25,height*dpi/96+14,22) != 0
+            assert size_layout_window(hwnd,width*dpi/96,height*dpi/96)
             toggle_page(mut s,0)
             let hits = paint(hwnd,mut s,mut icons,mut surface)
             assert Win.visible(hwnd) == 0 && surface.dc != 0
@@ -97,7 +110,7 @@ test "A hidden window follows agent to port to inspector and tests historical an
         let dpi = Win.dpi(hwnd).to_i32()
         for width in [548i32,770,1280,1930] {
             let h = if width < 600 { 465i32 } else { 776i32 }
-            assert Win.top(hwnd,0,0,0,width*dpi/96+25,h*dpi/96+14,22) != 0
+            assert size_layout_window(hwnd,width*dpi/96,h*dpi/96)
             activate(mut s,hwnd,3,h,jobs)
             let hits = paint(hwnd,mut s,mut icons,mut surface)
             assert center_works(hits,1000) && center_works(hits,1001)

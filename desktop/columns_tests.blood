@@ -113,7 +113,7 @@ test "A hidden window routes keyboard and mouse to every control in the columns 
         let dpi = Win.dpi(hwnd).to_i32()
         for width in [580i32,1090,1820] {
             let height = if width < 600 { 490i32 } else { 756i32 }
-            assert Win.top(hwnd,0,0,0,width*dpi/96+25,height*dpi/96+14,22) != 0
+            assert size_layout_window(hwnd,width*dpi/96,height*dpi/96)
             s.menu = 10
             s.prefs.columns = COLUMN_BITS
             let hits = paint(hwnd,mut s,mut icons,mut surface)
