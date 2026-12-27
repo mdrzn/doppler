@@ -22,13 +22,15 @@ try {
             throw "Could not match the test process and creation time. $($held.error)"
         }
     } finally { $file.Dispose() }
-    $after = & $exe --file-users $path | ConvertFrom-Json
-    if ($LASTEXITCODE -ne 0 -or $after.error -or $after.users.pid -contains $PID) {
-        throw 'Stale holder after closing the temporary file.'
-    }
     $missing = & $exe --file-users ($path + '.missing') | ConvertFrom-Json
     if ($LASTEXITCODE -eq 0 -or !$missing.error -or $missing.users.Count -ne 0) {
         throw 'A missing file must return an explicit error.'
+    }
+    # Finish on a successful native command. The GitHub pwsh runner propagates
+    # the last exit code, including the expected failure for a missing file.
+    $after = & $exe --file-users $path | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0 -or $after.error -or $after.users.pid -contains $PID) {
+        throw 'Stale holder after closing the temporary file.'
     }
     Write-Output 'Verified exclusive file owner, release and missing file.'
 } finally {
