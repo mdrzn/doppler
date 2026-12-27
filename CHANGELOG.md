@@ -1,3 +1,7 @@
+# Doppler 0.3.1
+
+The Linux probe now checks the executable name when a process reports itself as `MainThread`. Node.js development servers appear as `node` or `nodejs` in the process list and TCP view. Custom process titles are preserved. The TCP walkthrough now includes the shortcut to focus search.
+
 # Doppler 0.3.0
 
 This release adds ways to trace a local dev server back to its process, coding agent and WSL Git worktree. Extract the full ZIP to a new folder so the Windows executable and Linux probe use the same schema.

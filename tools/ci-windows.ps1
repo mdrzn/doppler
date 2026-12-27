@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory = $true)][string] $ProbeFile,
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')]
-    [string] $Version = '0.3.0',
+    [string] $Version = '0.3.1',
     [string] $Archive
 )
 $ErrorActionPreference = 'Stop'

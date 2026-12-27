@@ -4,7 +4,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')]
-    [string] $Version = '0.3.0',
+    [string] $Version = '0.3.1',
     [string] $Folder = (Join-Path (Split-Path -Parent $PSScriptRoot) 'dist')
 )
 $ErrorActionPreference = 'Stop'

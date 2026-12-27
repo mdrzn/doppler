@@ -136,9 +136,14 @@ priv fn system_cpu() -> Cpu needs { std.sys.Fs } fails { Problem } {
     cpu
 }
 
-// Some installations run an executable named after the installed version.
-// A numeric process name alone is not enough to classify it as an agent.
 priv fn program_name(name: str, exe: str) -> str {
+    // Node can expose the main thread name in stat. Keep custom titles
+    // and other runtimes named MainThread exactly as the kernel reports.
+    if name == "MainThread" {
+        if exe.ends_with("/node") { return "node" }
+        if exe.ends_with("/nodejs") { return "nodejs" }
+    }
+    // A numeric process name alone is not enough to classify it as an agent.
     if name.contains(".") && exe.ends_with("/claude/versions/$name") {
         for c in name.chars() { if c != '.' && (c < '0' || c > '9') { return name.clone() } }
         return "claude"
@@ -175,7 +180,9 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, std.os.Lib
         let (repo, project_id) = project(cwd, mut projects)
         let listeners = process_listeners(pid, stamp, mut tcp)
         let rss = if e.rss <= std.u64.MAX / page_size.to_u64() { e.rss * page_size.to_u64() } else { 0u64 }
-        let exe = if e.name.contains(".") { std.sys.Fs.read_link("/proc/$pid/exe") ?? "" } else { "" }
+        let exe = if e.name == "MainThread" || e.name.contains(".") {
+            std.sys.Fs.read_link("/proc/$pid/exe") ?? ""
+        } else { "" }
         rows.push(model.Row {
             name: program_name(e.name, exe), pid, ppid: e.ppid, stamp, cpu, memory: rss,
             io_read, io_write, project: repo, project_id, listeners, threads: e.threads, state: e.state.clone(), can_end,

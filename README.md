@@ -6,9 +6,9 @@ Doppler is a native Windows task manager for Windows and WSL 2, written in [Bloo
 
 *The screenshots use fictional process data in the native Windows interface.*
 
-## Run Doppler 0.3.0
+## Run Doppler 0.3.1
 
-Extract `Doppler-0.3.0-windows-x64.zip` to a local drive and open `Doppler.exe` as your regular user. Keep `doppler-probe` beside the executable. Windows monitoring works on its own.
+[Download the Windows x64 ZIP](https://github.com/mdrzn/doppler/releases/download/v0.3.1/Doppler-0.3.1-windows-x64.zip). Extract it to a local drive and open `Doppler.exe` as your regular user. Keep `doppler-probe` beside the executable. Windows monitoring works on its own.
 
 The portable build was tested on Windows 11 x64 and uses the Microsoft Visual C++ x64 runtime. The Linux probe needs x86-64, glibc 2.34 or later and standard WSL drive mounts such as `/mnt/c`.
 
@@ -16,7 +16,7 @@ Open your usual WSL distribution. Doppler asks WSL for running version 2 distrib
 
 ## Find a dev server
 
-1. Open **TCP ports** with **Ctrl+7** and type `3000`. Windows and WSL can have different owners for the same port. Check the environment and bound address.
+1. Open **TCP ports** with **Ctrl+7**, press **Ctrl+F**, then type `3000`. Windows and WSL can have different owners for the same port. Check the environment and bound address.
 2. Select a row to inspect the process. Use **Esc** to return to the same search. **Ctrl+C** on a highlighted listener copies the address and port.
 3. Select the agent name in the **Agent** column to see its process tree. In narrower windows, open the process and choose **Go to agent session** from its context menu.
 4. Choose **Activity → Left running** to check for processes that survived their parent. Some background services do this intentionally.
@@ -142,9 +142,9 @@ Use Blood 0.0.24 with its native build tools on both Windows and WSL. Check out 
 
 ```powershell
 .\tools\build.ps1 -Distribution Ubuntu
-.\tests\smoke.ps1 -Distribution Ubuntu -ExpectedVersion 0.3.0
+.\tests\smoke.ps1 -Distribution Ubuntu -ExpectedVersion 0.3.1
 .\tests\file-users.ps1
-.\tools\pack.ps1 -Version 0.3.0
+.\tools\pack.ps1 -Version 0.3.1
 ```
 
 Omit `-Distribution` to build with the default distribution. To use an existing Linux binary, pass `-ProbeFile path\to\doppler-probe` instead. On Linux, `bash tools/build-linux.sh` builds the probe separately. The finished files go in `dist`. Run `blood test` and `blood lint` from the repository root on each platform.

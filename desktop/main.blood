@@ -80,7 +80,7 @@ pub fn main() -> u8 {
             if args.len() == 2 && args[0] == "--file-users" { return report_users(args[1]) }
             if report_options(args) is .Some(opts) { return output(opts) }
             if args.len() == 1 && args[0] == "--version" {
-                let .Ok(_) = try std.sys.Stdio.write_out("Doppler 0.3.0\n") else { return 1 }
+                let .Ok(_) = try std.sys.Stdio.write_out("Doppler 0.3.1\n") else { return 1 }
                 return 0
             }
             let .Ok(_) = try std.sys.Stdio.write_out("Usage: Doppler.exe [--help | --version | --file-users <path> | --json [--windows-only] [--query <filter>]]\n") else { return 1 }

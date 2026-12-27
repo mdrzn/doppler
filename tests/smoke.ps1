@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Usage after building: .\tests\smoke.ps1 -Distribution Ubuntu -ExpectedVersion 0.3.0
+# Usage after building: .\tests\smoke.ps1 -Distribution Ubuntu -ExpectedVersion 0.3.1
 [CmdletBinding()]
 param(
     [string] $Folder,

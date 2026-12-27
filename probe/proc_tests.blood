@@ -65,6 +65,16 @@ test "end excludes init, self, PID overflow, missing stamps and exited tasks" {
     assert !eligible(std.u64.MAX, 42, 6, "Running")
 }
 
+test "MainThread identifies Node only when the executable basename matches" {
+    assert program_name("MainThread", "/home/user/.nvm/versions/node/v24.24.0/bin/node") == "node"
+    assert program_name("MainThread", "/usr/bin/nodejs") == "nodejs"
+    for path in ["", "/tmp/notnode", "/usr/bin/node24", "/opt/node/python", "/usr/bin/node (deleted)"] {
+        assert program_name("MainThread", path) == "MainThread"
+    }
+    assert program_name("my-server", "/usr/bin/node") == "my-server"
+    assert program_name("mainthread", "/usr/bin/node") == "mainthread"
+}
+
 test "Only the versioned Claude install directory identifies numeric process names" {
     assert program_name("2.1.0", "/home/user/.local/share/claude/versions/2.1.0") == "claude"
     assert program_name("2.1.0", "/tmp/versions/2.1.0") == "2.1.0"
