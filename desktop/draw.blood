@@ -183,7 +183,7 @@ priv fn paint(hwnd: u64, mut s: Screen, mut icons: AppIcons, mut frame: Surface)
     let height = (b.b*96+dpi-1)/dpi
     let was_split = split_groups(s)
     s.host_width = width
-    s.wide = is_list(s) && width >= 1800 && height >= 580 && s.prefs.summary
+    s.wide = s.page == 0 && width >= 1800 && height >= 580 && s.prefs.summary
     if !was_split && split_groups(s) { refresh(mut s) }
     s.offset = std.num.min(s.offset,scroll_limit(s,height))
     let c = Canvas { full: width, maximized: frame_maximized(hwnd), g, dc, dpi, w: width, h: height }

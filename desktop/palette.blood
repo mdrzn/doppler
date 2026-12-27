@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Keep the palette a closed list of local commands. Query text is only used
+// to rank existing entries and can never become an action or shell argument.
+priv struct Command {
+    priv id: u64
+    priv title: str
+    priv group: str
+    priv icon: u16
+    priv hint: str = ""
+    priv words: str = ""
+}
+
+priv const COMMANDS: [Command;45] = [
+    Command { id: 1, title: "Processes", group: "Page", icon: 0xe9d2, hint: "Ctrl 1", words: "tasks windows" },
+    Command { id: 3, title: "Agent sessions", group: "Page", icon: 0xe756, hint: "Ctrl 3", words: "coding codex claude opencode ai" },
+    Command { id: 93, title: "Projects", group: "Page", icon: 0xe8b7, hint: "Ctrl 6", words: "git repositories worktrees" },
+    Command { id: 94, title: "TCP ports", group: "Page", icon: 0xe839, hint: "Ctrl 7", words: "listeners localhost sockets network" },
+    Command { id: 95, title: "Activity", group: "Page", icon: 0xe81c, hint: "Ctrl 8", words: "events history timeline started exited left running orphan" },
+    Command { id: 2, title: "Performance", group: "Page", icon: 0xe9d9, hint: "Ctrl 2", words: "metrics charts peaks" },
+    Command { id: 4, title: "Containers", group: "Page", icon: 0xe7b8, hint: "Ctrl 4", words: "docker logs" },
+    Command { id: 295, title: "Find processes using a file", group: "Tool", icon: 0xe8a5, hint: "Ctrl O", words: "lock locked open owners handles usage file users" },
+    Command { id: 239, title: "Choose process columns", group: "View", icon: 0xe8a9, words: "customize table fields" },
+    Command { id: 10, title: "Search", group: "Tool", icon: 0xe721, hint: "Ctrl F", words: "find process" },
+    Command { id: 28, title: "Flat process list", group: "View", icon: 0xea37, words: "all tasks" },
+    Command { id: 15, title: "Process tree", group: "View", icon: 0xe8a7, words: "parents children hierarchy" },
+    Command { id: 29, title: "Group by application", group: "View", icon: 0xe80a, words: "apps executable totals" },
+    Command { id: 22, title: "Sort by CPU", group: "Sort", icon: 0xe8cb, words: "processor load" },
+    Command { id: 23, title: "Sort by memory", group: "Sort", icon: 0xe8cb, words: "ram working set rss" },
+    Command { id: 230, title: "Sort by GPU", group: "Sort", icon: 0xe8cb, words: "graphics engine" },
+    Command { id: 231, title: "Sort by VRAM", group: "Sort", icon: 0xe8cb, words: "video dedicated gpu memory" },
+    Command { id: 75, title: "Sort by I/O", group: "Sort", icon: 0xe8cb, words: "io throughput read write" },
+    Command { id: 232, title: "Sort by TCP port", group: "Sort", icon: 0xe8cb, words: "listeners sockets" },
+    Command { id: 267, title: "Find process by port", group: "Filter", icon: 0xe71c, hint: "port:", words: "tcp socket" },
+    Command { id: 268, title: "Show listening processes", group: "Filter", icon: 0xe71c, hint: "has:port", words: "tcp ports server" },
+    Command { id: 88, title: "Show WSL processes", group: "Filter", icon: 0xe71c, hint: "os:wsl", words: "linux guests" },
+    Command { id: 91, title: "Find by Git project", group: "Filter", icon: 0xe71c, hint: "project:", words: "folder repository worktree" },
+    Command { id: 89, title: "Find by process ID", group: "Filter", icon: 0xe71c, hint: "pid:" },
+    Command { id: 90, title: "Find children by parent PID", group: "Filter", icon: 0xe71c, hint: "ppid:" },
+    Command { id: 85, title: "Memory over 500 MiB", group: "Filter", icon: 0xe71c, hint: "mem>500mb", words: "ram rss" },
+    Command { id: 86, title: "CPU over 1%", group: "Filter", icon: 0xe71c, hint: "cpu>1%" },
+    Command { id: 87, title: "I/O over 1 MiB/s", group: "Filter", icon: 0xe71c, hint: "io>1mb", words: "throughput read write" },
+    Command { id: 269, title: "GPU over 1%", group: "Filter", icon: 0xe71c, hint: "gpu>1%" },
+    Command { id: 270, title: "VRAM over 1 GiB", group: "Filter", icon: 0xe71c, hint: "vram>1gb", words: "dedicated gpu memory" },
+    Command { id: 53, title: "CPU history", group: "Chart", icon: 0xe9d9, words: "load performance peak" },
+    Command { id: 54, title: "Memory history", group: "Chart", icon: 0xe9d9, words: "ram performance peak" },
+    Command { id: 55, title: "WSL memory history", group: "Chart", icon: 0xe9d9, words: "linux ram guest performance peak" },
+    Command { id: 56, title: "GPU history", group: "Chart", icon: 0xe9d9, words: "graphics performance" },
+    Command { id: 57, title: "Disk history", group: "Chart", icon: 0xe9d9, words: "physical drive performance read write" },
+    Command { id: 58, title: "Network history", group: "Chart", icon: 0xe9d9, words: "bandwidth performance throughput" },
+    Command { id: 11, title: "Pause monitoring", group: "Tool", icon: 0xe769, hint: "Space", words: "resume live polling" },
+    Command { id: 27, title: "Refresh now", group: "Tool", icon: 0xe72c, hint: "F5", words: "reload sample" },
+    Command { id: 47, title: "Compact rows", group: "Setting", icon: 0xe8ef, words: "density small spacing" },
+    Command { id: 48, title: "Show resource charts", group: "Setting", icon: 0xe9d9, words: "summary hide graphs" },
+    Command { id: 43, title: "Always on top", group: "Setting", icon: 0xe718, words: "window pin" },
+    Command { id: 44, title: "Minimize to tray", group: "Setting", icon: 0xe921, words: "system tray" },
+    Command { id: 46, title: "High memory alert", group: "Setting", icon: 0xe7ed, words: "ram warning notification" },
+    Command { id: 5, title: "Settings", group: "Page", icon: 0xe713, hint: "Ctrl 5", words: "preferences options" },
+    Command { id: 6, title: "Keyboard shortcuts", group: "Help", icon: 0xe765, hint: "F1", words: "hotkeys commands" }
+]
+
+priv struct Palette {
+    priv query: str = ""
+    priv high: u16 = 0
+    priv options: Vec<u64> = []
+    priv at: u64 = 0
+    priv first: u64 = 0
+}
+
+priv fn command_title(cmd: Command, paused: bool) -> str {
+    if cmd.id == 11 && paused { return "Resume monitoring" }
+    cmd.title.clone()
+}
+
+priv fn command_hint(cmd: Command, prefs: Preferences) -> str {
+    if cmd.group != "Setting" { return cmd.hint.clone() }
+    let enabled = match cmd.id {
+        43 => prefs.top, 44 => prefs.tray, 46 => prefs.alerts, 47 => prefs.compact, 48 => prefs.summary,
+        _ => false,
+    }
+    if enabled { "On" } else { "Off" }
+}
+
+// Rank a matching title first, then category, shortcut or aliases. Require all
+// words, regardless of order. Stable ties keep the list predictable as you type.
+priv fn command_score(cmd: Command, query: str, words: Vec<str>, paused: bool) -> u64 {
+    if words.is_empty() { return 1 }
+    let title = std.text.ascii_lower_str(command_title(cmd,paused))
+    if title == query || std.text.ascii_lower_str(cmd.hint) == query { return 1000 }
+    let tags = std.text.ascii_lower_str("${cmd.group} ${cmd.hint} ${cmd.words}")
+    let score = if title.starts_with(query) { 40u64 } else { 1u64 }
+    for word in words {
+        if title.starts_with(word) { score += 12 }
+        else if title.contains(" $word") { score += 9 }
+        else if title.contains(word) { score += 6 }
+        else if tags.starts_with(word) || tags.contains(" $word") { score += 4 }
+        else if tags.contains(word) { score += 2 }
+        else { return 0 }
+    }
+    score
+}
+
+priv fn palette_match(mut p: Palette, paused: bool) {
+    let folded = std.text.ascii_lower_str(p.query.trim())
+    let query = if folded.starts_with("ctrl+") { folded.replace("+"," ") } else { folded }
+    let words = std.text.split_whitespace(query)
+    let scores: Vec<u64> = []
+    p.options.clear()
+    p.at = 0
+    p.first = 0
+    for i in 0..COMMANDS.len() {
+        let score = command_score(COMMANDS[i],query,words,paused)
+        scores.push(score)
+        if score > 0 { p.options.push(i) }
+    }
+    if !words.is_empty() {
+        p.options.sort_by(|a: u64, b: u64| -> std.Ordering {
+            if scores[a] == scores[b] { a.cmp(b) } else { scores[b].cmp(scores[a]) }
+        })
+    }
+}
+
+priv fn palette_open(mut s: Screen) {
+    s.search = false
+    s.high = 0
+    s.keyboard = 0
+    s.hovered = 0
+    s.tip = false
+    s.menu = 11
+    s.palette = Palette {}
+    palette_match(mut s.palette,s.paused)
+}
+
+// Click targets encode command identity. A stale hit from a previous query
+// cannot invoke whatever command moved into that row.
+priv fn palette_action(s: Screen, id: u64) -> u64 {
+    let p = s.palette
+    if s.menu != 11 || p.options.is_empty() { return 0 }
+    if id == 0 && p.at < p.options.len() { return COMMANDS[p.options[p.at]].id }
+    if id < 600 || id >= 600+COMMANDS.len() || !p.options.contains(id-600) { return 0 }
+    COMMANDS[id-600].id
+}
+
+priv fn palette_count(h: i32) -> u64 {
+    std.num.min(10i32,std.num.max(1i32,(h-BAR-132)/40)).to_u64()
+}
+
+priv fn palette_top(p: Palette, room: u64) -> u64 {
+    let max_top = offset_limit(p.options.len(),room)
+    let start = std.num.min(std.num.min(p.at,p.first),max_top)
+    if p.at >= start+room { return p.at+1-room }
+    start
+}
+
+priv fn palette_wheel(mut s: Screen, diff: i32, h: i32) {
+    if s.menu != 11 || s.palette.options.is_empty() { return }
+    let n = s.palette.options.len()
+    let room = palette_count(h)
+    let start = palette_top(s.palette,room)
+    let at = std.num.min(offset_limit(n,room).to_i64(),std.num.max(0i64,start.to_i64()+diff.to_i64())).to_u64()
+    s.palette.first = at
+    s.palette.at = std.num.max(at,std.num.min(s.palette.at,at+room-1))
+    s.hovered = 0
+}
+
+priv fn palette_key(mut s: Screen, key: u64, h: i32) -> bool {
+    if s.menu != 11 { return false }
+    if key == 27 || key == 112 {
+        s.menu = 0
+        s.palette = Palette {}
+        return true
+    }
+    if key == 8 {
+        s.palette.high = 0
+        let text = s.palette.query
+        if !text.is_empty() {
+            s.palette.query = text[0..text.floor_char_boundary(text.len()-1)].clone()
+            palette_match(mut s.palette,s.paused)
+            s.hovered = 0
+        }
+        return true
+    }
+    if key != 9 && key != 33 && key != 34 && key != 35 && key != 36 && key != 38 && key != 40 { return false }
+    let n = s.palette.options.len()
+    if n == 0 { return true }
+    let room = palette_count(h)
+    let at = std.num.min(n-1,s.palette.at)
+    if key == 36 { at = 0 }
+    if key == 35 { at = n-1 }
+    if key == 33 { at -= std.num.min(room,at) }
+    if key == 34 { at = std.num.min(n-1,at+room) }
+    if key == 38 { at = if at == 0 { n-1 } else { at-1 } }
+    if key == 40 || key == 9 { at = (at+1)%n }
+    s.palette.at = at
+    s.palette.first = palette_top(s.palette,room)
+    s.hovered = 0
+    true
+}
+
+priv fn palette_type(mut s: Screen, code: u64) {
+    if s.menu != 11 || code < 32 || code > 65535 || code == 127 { return }
+    if code >= 0xd800 && code < 0xdc00 { s.palette.high = code.to_u16(); return }
+    let pair: [u16;2] = [s.palette.high,code.to_u16()]
+    s.palette.high = 0
+    let start = if pair[0] != 0 && code >= 0xdc00 && code < 0xe000 { 0u64 } else { 1u64 }
+    let ch = std.utf16.utf16_to_utf8_strict(pair[start..2]) ?? ""
+    if ch.is_empty() || s.palette.query.len()+ch.len() > 96 { return }
+    s.palette.query.push(ch)
+    s.hovered = 0
+    palette_match(mut s.palette,s.paused)
+}
+
+priv fn command_input(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i32) needs { Win } {
+    let q = s.palette.query
+    glyph(c,x+16,y+11,34,36,0xe721,RED)
+    let room = w-147
+    let pos = measure(c,q,12)
+    let start = x+57
+    let end = start+std.num.min(pos,room)
+    if q.is_empty() { label(c,start+3,y+10,room,37,"Search commands",12,MUTED,0) }
+    else {
+        let clip = rect(c,start,y+11,room+1,36)
+        let saved = Win.save_dc(c.dc)
+        let _ = Win.clip(c.dc,clip.l,clip.t,clip.r,clip.b)
+        label(c,end-pos,y+10,pos+4,37,q,12,PAPER,0)
+        let _ = Win.restore_dc(c.dc,saved)
+    }
+    fill(c,end+1,y+18,1,22,RED)
+    card(c,x+w-59,y+16,39,25,5,if s.hovered == 39 { BORDER } else { PANEL },BORDER)
+    label(c,x+w-59,y+16,39,25,"Esc",2,SOFT,1)
+    target(mut hits,39,x+w-64,y+11,49,35)
+    hairline(c,x+1,y+58,w-2,BORDER)
+}
+
+priv fn command_row(c: Canvas, s: Screen, mut hits: Vec<Hit>, index: u64,
+    x: i32, y: i32, w: i32) needs { Win } {
+    let code = s.palette.options[index]
+    let id = 600+code
+    let cmd = COMMANDS[code]
+    let selected = index == s.palette.at
+    let hover = s.hovered == id
+    if hover || selected {
+        tile(c,x,y,w,38,7,if selected { 0x412c30u32 } else { BORDER })
+    }
+    if selected { tile(c,x,y+9,3,20,2,RED) }
+    let ink = if selected { RED } else if hover { PAPER } else { SOFT }
+    let icon = if cmd.id == 11 && s.paused { 0xe768u16 } else { cmd.icon }
+    glyph(c,x+11,y,26,38,icon,ink)
+    let hint = command_hint(cmd,s.prefs)
+    let hint_w = if hint.is_empty() { 0i32 } else { measure(c,hint,2)+18 }
+    if hint_w > 0 {
+        let left = x+w-hint_w-12
+        if cmd.group == "Setting" {
+            label(c,left,y,hint_w,38,hint,2,if hint == "On" { MINT } else { MUTED },2)
+        } else {
+            card(c,left,y+8,hint_w,22,5,if selected { 0x33262au32 } else { PANEL },if selected { 0x644042u32 } else { BORDER })
+            label(c,left,y+8,hint_w,22,hint,2,if selected { PAPER } else { SOFT },1)
+        }
+    }
+    let group = x+w-195
+    label(c,group,y,82,38,cmd.group,2,if selected { 0xffb5adu32 } else { MUTED },2)
+    label(c,x+46,y,group-x-49,38,command_title(cmd,s.paused),if selected { 1u64 } else { 0u64 },PAPER,0)
+    target(mut hits,id,x,y,w,38)
+}
+
+priv fn command_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let n = s.palette.options.len()
+    let room = palette_count(c.h)
+    let visible = std.num.min(n,room)
+    let first = palette_top(s.palette,room)
+    let w = std.num.min(645i32,c.full-48)
+    let x = (c.full-w)/2
+    let full_h = 111+room.to_i32()*40
+    // Keep the search box fixed while the result count changes.
+    let y = BAR+std.num.max(8i32,(c.h-BAR-full_h)/3)
+    let h = 111+std.num.max(visible.to_i32(),if n == 0 { 2i32 } else { 1i32 })*40
+    floating(c,mut hits,x,y,w,h)
+    target(mut hits,699,x,y,w,h)
+    command_input(c,s,mut hits,x,y,w)
+    if n == 0 {
+        label(c,x+18,y+68,w-36,34,"No matching commands",1,PAPER,1)
+        label(c,x+18,y+97,w-36,24,"Try a page name, shortcut or metric.",6,MUTED,1)
+    }
+    for k in first..first+visible {
+        command_row(c,s,mut hits,k,x+10,y+65+(k-first).to_i32()*40,w-20)
+    }
+    if n > visible {
+        let height = room.to_i32()*40-4
+        let thumb = thumb_height(height,n,room)
+        let shift = (height-thumb)*first.to_i32()/(n-room).to_i32()
+        tile(c,x+w-7,y+65+shift,3,thumb,1,0x646976)
+    }
+    hairline(c,x+1,y+h-40,w-2,BORDER)
+    label(c,x+21,y+h-38,w-147,35,"↑  ↓   Navigate       Enter   Run       Esc   Close",11,SOFT,0)
+    let status = if n == 0 { "0 results" } else { "${s.palette.at+1} of $n" }
+    label(c,x+w-110,y+h-38,88,35,status,11,MUTED,2)
+}

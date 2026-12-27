@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv struct Options {
+    priv windows: bool = false
+    priv query: str = ""
+}
+
+priv fn report_options(args: Vec<str>) -> Option<Options> {
+    if args.is_empty() || args[0] != "--json" { return .None }
+    let opts = Options {}
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--windows-only" && !opts.windows { opts.windows = true }
+        else if args[i] == "--query" && opts.query.is_empty() && i+1 < args.len() {
+            i += 1
+            if args[i].starts_with("--") || args[i].trim().is_empty() || !model.valid_search(args[i]) { return .None }
+            opts.query = args[i].clone()
+        } else { return .None }
+        i += 1
+    }
+    .Some(move opts)
+}
+
+// The owner metadata explains why a matching child is in this group.
+// A project has no single owner, so its root PID and stamp are zero.
+@derive(std.Json)
+priv struct Summary {
+    priv environment: str
+    priv name: str
+    priv project: str
+    priv project_id: u64
+    priv root_pid: u64
+    priv root_stamp: u64
+    priv pids: Vec<u64>
+    priv ports: Vec<u64>
+    priv memory: u64
+    priv cpu: f64
+}
+
+@derive(std.Json)
+priv struct Snapshot {
+    priv sources: Vec<model.Source>
+    priv performance: model.Perf
+    priv sessions: Vec<Summary>
+    priv projects: Vec<Summary>
+}
+
+priv fn summaries(sources: Vec<model.Source>, items: Vec<model.Item>, agents: bool) -> Vec<Summary> {
+    let groups = model.workloads(sources,items,agents)
+    let out: Vec<Summary> = []
+    for group in groups {
+        let src = sources[group.root.source]
+        let root = src.rows[group.root.index]
+        let pids = [src.rows[it.index].pid for it in group.members]
+        out.push(Summary { environment: src.name.clone(), name: group.name.clone(),
+            project: group.project.clone(), project_id: group.project_id,
+            root_pid: if agents { root.pid } else { 0u64 },
+            root_stamp: if agents { root.stamp } else { 0u64 },
+            pids: move pids, ports: group.ports.clone(), memory: group.memory, cpu: group.cpu })
+    }
+    out
+}
+
+priv fn snapshot(move sources: Vec<model.Source>, performance: model.Perf, query: str) -> Snapshot {
+    let items = model.visible(sources,model.Query { text: query.clone() })
+    let sessions = summaries(sources,items,true)
+    let projects = summaries(sources,items,false)
+    if !query.is_empty() {
+        // Keep every source, including empty and failed distributions.
+        // Derive memberships above while all parent rows are still available.
+        let rows: Vec<Vec<model.Row>> = []
+        for _ in sources { rows.push([]) }
+        for it in items { rows[it.source].push(sources[it.source].rows[it.index].clone()) }
+        let i = 0u64
+        for matches in move rows { sources[i].rows = move matches; i += 1 }
+    }
+    Snapshot { sources: move sources, performance, sessions: move sessions, projects: move projects }
+}
+
+// File lookup intentionally skips WSL and performance sampling. Return only
+// Windows identities supplied by Restart Manager and checked against a live
+// snapshot. If a process has exited, leave its name empty.
+@derive(std.Json)
+priv struct FileOwner {
+    priv pid: u64
+    priv stamp: u64
+    priv name: str
+    priv live: bool
+}
+
+@derive(std.Json)
+priv struct FileReport {
+    priv users: Vec<FileOwner> = []
+    priv error: str = ""
+}
+
+priv fn file_report(src: model.Source, data: host.FileUsers) -> FileReport {
+    if !data.error.is_empty() { return FileReport { error: data.error.clone() } }
+    let report = FileReport { error: src.error.clone() }
+    let ids = pid_index(src)
+    for task in data.tasks {
+        let name = ""
+        let live = false
+        if task.stamp != 0 && ids.lookup(task.pid) is .Some(i) && src.rows[i].stamp == task.stamp {
+            live = true
+            name = src.rows[i].name.clone()
+        }
+        report.users.push(FileOwner { pid: task.pid, stamp: task.stamp, name, live })
+    }
+    report
+}
+
+priv fn report_users(path: str) -> u8 needs { std.sys.Stdio, host.Win, host.Restart } {
+    let users = host.file_users(path)
+    let sampler = host.WinSampler {}
+    let source = if users.tasks.is_empty() { model.Source { name: "Windows" } } else { host.windows(mut sampler) }
+    let report = file_report(source,users)
+    let json = std.json.encode(report)
+    let .Ok(_) = try std.sys.Stdio.write_out("$json\n") else { return 1 }
+    if report.error.is_empty() { 0 } else { 1 }
+}

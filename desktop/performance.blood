@@ -121,7 +121,7 @@ priv fn hover_plot(c: Canvas, s: Screen, i: u64, x: i32, y: i32, w: i32, h: i32)
     let n = std.num.min(s.span,samples.len())
     if n < 2 { return }
     let pos = std.num.min(w,std.num.max(0i32,s.mx-x))
-    let point = (pos.to_u64()*(n-1)+w.to_u64()/2)/w.to_u64()
+    let point = plot_index(n,n,pos,w)
     let px = x+(point*w.to_u64()/(n-1)).to_i32()
     let peak = peak_for(s,i,s.span)
     let j = samples.len()-n+point
@@ -209,7 +209,15 @@ priv fn chart_large(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w:
         let ms = times[times.len()-1]-times[times.len()-n]
         "${num1(ms.to_f64()/1000.0)} s    ·    $n samples"
     } else { "Collecting samples…" }
-    label(c,left,y+h-30,width-60,22,time,11,MUTED,0)
+    let detail = i <= 3 && n > 0 && width > 310
+    let pad = if detail { 207i32 } else { 60i32 }
+    label(c,left,y+h-30,width-pad,22,time,11,MUTED,0)
+    if detail {
+        let a = left+width-183
+        if s.hovered == 273 { tile(c,a,y+h-33,119,27,5,HOVER) }
+        label(c,a,y+h-33,119,27,"Inspect peak   ↗",2,if s.hovered == 273 { PAPER } else { col },1)
+        target(mut hits,273,a,y+h-33,119,27)
+    }
     label(c,left+width-60,y+h-30,60,22,if s.paused { "Paused" } else { "Latest" },11,MUTED,2)
 }
 

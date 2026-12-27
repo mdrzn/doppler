@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Keep only enough metadata to explain a sample. No handles, command lines,
+// full paths, environment variables, or references to recycled row indexes.
+priv struct Reading {
+    priv key: Pick
+    priv cpu: f64
+    priv memory: u64
+    priv gpu: f64
+    priv vram: i64
+    priv ppid: u64
+    priv project: str
+    priv port: u64
+    priv address: str = ""
+}
+
+priv struct Moment {
+    priv clock: u64
+    priv origin: str
+    priv cpu: f64
+    priv ram: f64
+    priv gpu: f64 = -1.0
+    priv busy: Vec<Reading> = []
+    priv large: Vec<Reading> = []
+}
+
+priv struct Change {
+    priv task: Reading
+    priv clock: u64
+    priv kind: u64
+    priv parent: str = ""
+}
+
+priv struct Ledger {
+    priv events: Vec<Change> = []
+    priv detached: Vec<Change> = []
+    priv host: Vec<Moment> = []
+    priv guest: Vec<Moment> = []
+    priv graphics: Vec<Moment> = []
+    priv past: Option<Change> = .None
+    priv frozen: Option<Moment> = .None
+    priv by_activity: bool = true
+    priv latest: u64 = 0
+}
+
+priv const STARTED: u64 = 1
+priv const STOPPED: u64 = 2
+priv const LEFT: u64 = 3
+priv const LISTENING: u64 = 4
+
+priv fn measure_task(src: model.Source, i: u64, guest: bool) -> Reading {
+    let r = src.rows[i]
+    let key = Pick { origin: src.name.clone(), pid: r.pid, stamp: r.stamp, name: r.name.clone(), linux: guest }
+    let port = if r.listeners.is_empty() { 0u64 } else { r.listeners[0].port }
+    Reading { key, cpu: r.cpu, memory: r.memory, gpu: r.gpu, vram: r.vram, ppid: r.ppid, project: r.project.clone(), port }
+}
+
+priv fn rank_readings(src: model.Source, guest: bool, busy: bool, graphics: bool) -> Vec<Reading> {
+    let slots: [u64;8] = [0u64;8]
+    let values: [f64;8] = [0.0;8]
+    let n = 0u64
+    for i in 0..src.rows.len() {
+        let r = src.rows[i]
+        let value = if graphics {
+            if busy { r.gpu } else { r.vram.to_f64() }
+        } else if busy { r.cpu } else { r.memory.to_f64() }
+        if !value.is_finite() || value <= values[7] || r.stamp == 0 || r.state == "Restricted" { continue }
+        let j = std.num.min(n,7u64)
+        while j > 0 && value > values[j-1] {
+            slots[j] = slots[j-1]
+            values[j] = values[j-1]
+            j -= 1
+        }
+        slots[j] = i
+        values[j] = value
+        n = std.num.min(n+1,8u64)
+    }
+    [measure_task(src,slots[k],guest) for k in 0..n]
+}
+
+priv fn remember(mut frames: Vec<Moment>, src: model.Source, guest: bool, now: u64, gpu: f64) {
+    if frames.len() >= 60 { if (try frames.remove(0)) is .Err(_) { return } }
+    frames.push(Moment { clock: now, origin: src.name.clone(), cpu: src.cpu, ram: share(src), gpu,
+        busy: rank_readings(src,guest,true,gpu >= 0.0), large: rank_readings(src,guest,false,gpu >= 0.0) })
+}
+
+priv fn append_change(mut items: Vec<Change>, move event: Change, cap: u64) {
+    if items.len() >= cap { if (try items.remove(0)) is .Err(_) { return } }
+    items.push(move event)
+}
+
+priv fn pid_index(src: model.Source) -> Map<u64,u64> {
+    let ids = Map.with_capacity<u64,u64>(src.rows.len())
+    for i in 0..src.rows.len() { ids.insert(src.rows[i].pid,i) }
+    ids
+}
+
+priv fn same_birth(row: model.Row, src: model.Source, ids: Map<u64,u64>) -> bool {
+    let .Some(at) = ids.lookup(row.pid) else { return false }
+    src.rows[at].stamp == row.stamp
+}
+
+// Diff only consecutive successful observations of the same environment.
+// A disconnected guest or a permission change is not a mass exit event.
+priv fn compare_samples(mut book: Ledger, before: model.Source, after: model.Source, guest: bool, now: u64) {
+    if before.name != after.name || before.error != "" || after.error != "" ||
+        before.rows.is_empty() || after.rows.is_empty() { return }
+    let old = pid_index(before)
+    let fresh = pid_index(after)
+    let budget = 128u64
+    for i in 0..before.rows.len() {
+        let r = before.rows[i]
+        if r.stamp == 0 { continue }
+        if !same_birth(r,after,fresh) {
+            if fresh.lookup(r.pid) is .Some(k) && after.rows[k].stamp == 0 { continue }
+            if budget > 0 {
+                append_change(mut book.events,Change { task: measure_task(before,i,guest), clock: now, kind: STOPPED },384)
+                budget -= 1
+            }
+            continue
+        }
+        // Require a previously observed parent and child. An initial PPID
+        // of 1, common for normal Linux services, is insufficient evidence.
+        if r.ppid <= 1 || r.ppid == r.pid { continue }
+        let .Some(p) = old.lookup(r.ppid) else { continue }
+        let parent = before.rows[p]
+        if parent.stamp == 0 || parent.stamp > r.stamp || same_birth(parent,after,fresh) { continue }
+        if fresh.lookup(parent.pid) is .Some(k) && after.rows[k].stamp == 0 { continue }
+        let .Some(index) = fresh.lookup(r.pid) else { continue }
+        let child = after.rows[index]
+        if child.name != r.name { continue }
+        let event = Change { task: measure_task(after,index,guest), clock: now, kind: LEFT, parent: parent.name.clone() }
+        append_change(mut book.detached,event.clone(),128)
+        append_change(mut book.events,move event,384)
+    }
+    for i in 0..after.rows.len() {
+        if budget == 0 { break }
+        let r = after.rows[i]
+        if r.stamp == 0 { continue }
+        let born = !same_birth(r,before,old)
+        if born {
+            if old.lookup(r.pid) is .Some(k) && before.rows[k].stamp == 0 { continue }
+            append_change(mut book.events,Change { task: measure_task(after,i,guest), clock: now, kind: STARTED },384)
+            budget -= 1
+        }
+        if r.listeners.is_empty() || !before.tcp_ok || !after.tcp_ok { continue }
+        for endpoint in r.listeners {
+            if budget == 0 { break }
+            if !born && old.lookup(r.pid) is .Some(prior) {
+                let known = for addr in before.rows[prior].listeners {
+                    if addr.port == endpoint.port && addr.address == endpoint.address { break true }
+                } else { false }
+                if known { continue }
+            }
+            let task = measure_task(after,i,guest)
+            task.port = endpoint.port
+            task.address = endpoint.address.clone()
+            append_change(mut book.events,Change { task: move task, clock: now, kind: LISTENING },384)
+            budget -= 1
+        }
+    }
+}
+
+priv fn prune_detached(mut s: Screen) {
+    let n = s.book.detached.len()
+    for i in 0..n {
+        let k = n-1-i
+        if find_key(s,s.book.detached[k].task.key) is .None {
+            if (try s.book.detached.remove(k)) is .Err(_) { return }
+        }
+    }
+}
+
+priv fn offset_time(now: u64, when: u64) -> str {
+    let seconds = (now-std.num.min(now,when))/1000
+    if seconds < 1 { return "now" }
+    if seconds < 60 { return "${seconds}s" }
+    if seconds < 3600 { return "${seconds/60}m ${seconds%60}s" }
+    "${seconds/3600}h ${(seconds/60)%60}m"
+}

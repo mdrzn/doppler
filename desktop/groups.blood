@@ -4,7 +4,7 @@ namespace desktop
 priv const GROUP: u64 = 20_000_000
 
 priv fn split_groups(s: Screen) -> bool {
-    is_list(s) && !s.grouped && (s.host_width >= 2780 || (!s.wide && s.host_width >= 1800))
+    s.page == 0 && !s.grouped && (s.host_width >= 2780 || (!s.wide && s.host_width >= 1800))
 }
 
 priv fn workspace_width(s: Screen, w: i32) -> i32 {

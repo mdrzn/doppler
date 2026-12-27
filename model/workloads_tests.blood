@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+priv fn workspace_rows() -> Vec<Source> {
+    [
+        Source { name: "Windows", rows: [
+            Row { pid: 11, name: "Claude.EXE", memory: 50 },
+            Row { pid: 12, name: "node.exe", ppid: 11, memory: 250 }
+        ] },
+        Source { name: "Ubuntu", tcp_ok: true, rows: [
+            Row { pid: 10, name: "shell", project: "editor", project_id: 900, memory: 50 },
+            Row { pid: 11, name: "codex", ppid: 10, memory: 100, cpu: 2.0,
+                listeners: [Listener { address: "::1", v6: true, port: 8080 }] },
+            Row { pid: 12, name: "claude", ppid: 11, memory: 80, cpu: 0.5 },
+            Row { pid: 20, name: "node", ppid: 12, memory: 700, cpu: 4.5, listeners: [
+                Listener { address: "127.0.0.1", port: 3000 },
+                Listener { address: "::1", port: 3000, v6: true },
+                Listener { address: "127.0.0.1", port: 8080 }
+            ] },
+            Row { pid: 21, name: "git", ppid: 11, memory: 30, project: "editor", project_id: 901 },
+            Row { pid: 22, name: "unknown", ppid: 99, memory: 2000 },
+            Row { pid: 23, name: "codex", ppid: 10, memory: 300 }
+        ] },
+        Source { name: "Debian", rows: [
+            Row { pid: 12, name: "node", ppid: 11, memory: 30, project: "editor", project_id: 900 }
+        ] }
+    ]
+}
+
+test "The outermost agent owns nested agents and descendants once within its own source" {
+    let sources = workspace_rows()
+    let all = workloads(sources, visible(sources, Query {}), true)
+    assert all.len() == 3
+    let codex = all[0]
+    assert codex.root.source == 1 && codex.root.index == 1 && codex.name == "codex"
+    assert codex.project == "editor" && codex.project_id == 900
+    assert codex.cpu == 7.0 && codex.memory == 910 && codex.ports == [3000u64, 8080]
+    assert codex.members.len() == 4 && codex.members[0].index == 3 && codex.members[3].index == 4
+    assert all[1].root.source == 0 && all[1].name == "Claude.EXE" && all[1].memory == 300
+    assert all[2].root.index == 6 && all[2].name == "codex" && all[2].memory == 300
+    let reversed = workloads(sources, visible(sources, Query { agents: true, reverse: false }), true)
+    assert reversed.len() == 3 && reversed[0].root.index == 1 && reversed[1].root.source == 0
+    assert agent_owner(sources[1], 3) is .Some(1)
+    assert agent_owner(sources[1], 6) is .Some(6)
+    assert agent_owner(sources[1], 5) is .None
+    assert agent_owner(sources[2], 0) is .None
+    assert agent_owner(sources[0], std.u64.MAX) is .None
+}
+
+test "A filtered child inherits ownership from hidden ancestors without adding their totals" {
+    let sources = workspace_rows()
+    let found = visible(sources, Query { text: "node port:3000", agents: true })
+    let all = workloads(sources, found, true)
+    assert all.len() == 1 && all[0].members.len() == 1 && all[0].members[0].index == 3
+    assert all[0].root.index == 1 && all[0].project_id == 900
+    assert all[0].memory == 700 && all[0].cpu == 4.5
+    let projects = workloads(sources, found, false)
+    assert projects.len() == 1 && projects[0].root.index == 3 && projects[0].project_id == 900
+    let git = workloads(sources, visible(sources, Query { text: "git" }), true)
+    assert git.len() == 1 && git[0].ports.is_empty() && git[0].project_id == 900
+}
+
+test "Each worktree has a separate total by environment, project name and project ID" {
+    let sources = workspace_rows()
+    let all = workloads(sources, visible(sources, Query {}), false)
+    assert all.len() == 3
+    let project = all[0]
+    assert project.name == "editor" && project.project == "editor" && project.project_id == 900
+    assert project.root.source == 1 && project.root.index == 3 && project.members.len() == 5
+    assert project.memory == 1230 && project.ports == [3000u64, 8080]
+    assert all[1].root.source == 1 && all[1].project_id == 901 && all[1].memory == 30
+    assert all[2].root.source == 2 && all[2].project_id == 900 && all[2].memory == 30
+}
+
+test "A reused PID cannot pass an agent or project to an older process" {
+    let sources: Vec<Source> = [Source { name: "Linux", rows: [
+        Row { pid: 2, name: "gemini", project: "new", stamp: 10 },
+        Row { pid: 3, ppid: 2, name: "old", stamp: 9 },
+        Row { pid: 4, ppid: 3, name: "orphan", stamp: 11 },
+        Row { pid: 5, ppid: 2, name: "child", stamp: 10 }
+    ] }]
+    let all = visible(sources, Query {})
+    assert workloads(sources, all, true)[0].members.len() == 2
+    assert workloads(sources, all, false)[0].members.len() == 2
+    assert agent_owner(sources[0], 2) is .None
+    assert agent_owner(sources[0], 3) is .Some(0)
+}
+
+test "A cycle picks one agent deterministically and preserves the nearest known worktree" {
+    let sources: Vec<Source> = [Source { name: "Linux", rows: [
+        Row { pid: 8, ppid: 10, name: "node" },
+        Row { pid: 10, ppid: 30, name: "shell" },
+        Row { pid: 30, ppid: 20, name: "codex", project: "one" },
+        Row { pid: 20, ppid: 10, name: "aider", project: "two" },
+        Row { pid: 40, ppid: 40, name: "loop" }
+    ] }]
+    let items = visible(sources, Query {})
+    let agents = workloads(sources, items, true)
+    assert agents.len() == 1 && agents[0].members.len() == 4
+    assert agents[0].root.index == 3 && agents[0].project == "two"
+    for i in 0u64..4 { assert agent_owner(sources[0], i) is .Some(3) }
+    let projects = workloads(sources, items, false)
+    assert projects.len() == 2 && projects[0].name == "one" && projects[0].members.len() == 3
+    assert projects[1].name == "two" && projects[1].members.len() == 1
+}
+
+test "Stale and duplicate view items are ignored and memory totals saturate" {
+    let sources: Vec<Source> = [Source { name: "Linux", rows: [
+        Row { pid: 2, name: "goose", memory: std.u64.MAX, cpu: std.f64.NAN },
+        Row { pid: 3, ppid: 2, name: "child", memory: 1, cpu: 1.0,
+            listeners: [Listener { address: "", port: 0 }, Listener { address: "", port: 65536 }] }
+    ] }]
+    let items: Vec<Item> = [Item { source: 0, index: 0 }, Item { source: 0, index: 1 },
+        Item { source: 0, index: 1 }, Item { source: 0, index: 2 }, Item { source: 1, index: 0 }]
+    let all = workloads(sources, items, true)
+    assert all.len() == 1 && all[0].members.len() == 2
+    assert all[0].memory == std.u64.MAX && all[0].cpu == 1.0 && all[0].ports.is_empty()
+    assert workloads([], items, true).is_empty() && workloads(sources, [], false).is_empty()
+}
+
+test "Duplicate PID records cannot claim a child with an ambiguous parent" {
+    let source = Source { name: "Linux", rows: [
+        Row { pid: 4, name: "codex", project: "editor" },
+        Row { pid: 4, name: "copilot", project: "docs" },
+        Row { pid: 5, ppid: 4, name: "compiler" }
+    ] }
+    assert agent_owner(source, 2) is .None
+    assert visible([source.clone()], Query { agents: true }).len() == 2
+    let items: Vec<Item> = [Item { source: 0, index: 2 }]
+    assert workloads([source.clone()], items, false).is_empty()
+}
+
+test "A deep chain resolves an unseen root even when the child appears first" {
+    let source = Source { name: "Ubuntu" }
+    for i in 0u64..1024 {
+        source.rows.push(Row { pid: i+1, ppid: i+2, name: "child" })
+    }
+    source.rows.push(Row { pid: 1025, name: "cursor-agent", project: "big", project_id: 110 })
+    assert agent_owner(source, 0) is .Some(1024)
+    let first: Vec<Item> = [Item { source: 0, index: 0 }]
+    let found = workloads([move source], first, true)
+    assert found.len() == 1 && found[0].root.index == 1024 && found[0].project_id == 110
+}

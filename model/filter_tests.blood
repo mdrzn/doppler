@@ -92,8 +92,8 @@ test "I/O sorting and filters use the same sum and separate missing counters fro
     assert down[0].index == 1 && down[1].index == 0 && down[4].index == 3
     assert down[5].source == 0 && down[6].source == 1
     let up = visible(rows, Query { order: 8, reverse: false })
-    assert up[0].source == 0 && up[0].index == 2 && up[1].source == 1
-    assert up[2].index == 3 && up[6].index == 1
+    assert up[0].source == 0 && up[0].index == 3 && up[4].index == 1
+    assert up[5].source == 0 && up[5].index == 2 && up[6].source == 1
 }
 
 test "Malformed filter values never broaden a query or panic on non-ASCII input" {
@@ -115,5 +115,70 @@ test "Invalid or incomplete samples fail both sides of numeric comparisons" {
     ] }]
     for query in ["cpu>0", "cpu<=100", "io>0", "io<1", "mem<1"] {
         assert visible(rows, Query { text: query.clone() }).is_empty()
+    }
+}
+
+test "Port filters check the listeners on the same row as all other filters" {
+    let rows: Vec<Source> = [
+        Source { name: "Windows", tcp_ok: true, rows: [
+            Row { pid: 3, name: "node.exe", listeners: [
+                Listener { address: "127.0.0.1", port: 3000 },
+                Listener { address: "::1", v6: true, port: 65535 }
+            ] },
+            Row { pid: 3000, name: "proxy", listeners: [Listener { address: "0.0.0.0", port: 30001 }] }
+        ] },
+        Source { name: "Ubuntu", tcp_ok: true, rows: [
+            Row { pid: 3, name: "node", listeners: [Listener { address: "::", v6: true, port: 3000 }] },
+            Row { pid: 4, name: "port:3000" },
+            Row { pid: 5, name: "bad", listeners: [Listener { address: "0.0.0.0", port: 0 }] }
+        ] }
+    ]
+    assert valid_search("has:port port:1") && valid_search("port:65535")
+    assert visible(rows, Query { text: "HaS:PoRT" }).len() == 3
+    assert visible(rows, Query { text: "port:3000" }).len() == 2
+    assert visible(rows, Query { text: "port:3000 port:65535" }).len() == 1
+    assert visible(rows, Query { text: "port:3000 port:30001" }).is_empty()
+    let filtered = visible(rows, Query { text: "node PoRt:03000 os:wsl pid:3" })
+    assert filtered.len() == 1 && filtered[0].source == 1
+    let exact = visible(rows, Query { text: "port:3000", exact: true })
+    assert exact.len() == 1 && exact[0].index == 1
+    assert first_port(rows[0].rows[0]) == 3000 && first_port(rows[1].rows[2]) == -1
+    let desc = visible(rows, Query { order: 11 })
+    let asc = visible(rows, Query { order: 11, reverse: false })
+    assert desc[0].source == 0 && desc[0].index == 1 && desc[1].index == 0
+    assert asc[0].index == 0 && asc[1].index == 0 && asc[2].index == 1
+    assert desc[3].source == 1 && asc[3].source == 1 && asc[4].index == 2
+    for bad in ["port:", "port:0", "port:+1", "port:-1", "port:65536", "port:3.0", "port:1:2",
+        "port:18446744073709551616", "port:８０", "has:", "has:tcp", "has:port:3000"] {
+        assert !valid_search(bad)
+        assert visible(rows, Query { text: bad.clone() }).is_empty()
+    }
+}
+
+test "GPU and VRAM comparisons distinguish idle devices from unreported metrics" {
+    let rows: Vec<Source> = [Source { name: "Windows", rows: [
+        Row { pid: 1, name: "no sample" },
+        Row { pid: 2, name: "idle", gpu: 0.0, vram: 0 },
+        Row { pid: 3, name: "browser", gpu: 1.5, vram: 1073741824 },
+        Row { pid: 4, name: "renderer", gpu: 9.0, vram: 104857600 },
+        Row { pid: 5, name: "bad sample", gpu: std.f64.NAN },
+        Row { pid: 6, name: "bad sample", gpu: std.f64.INFINITY }
+    ] }]
+    let both = visible(rows, Query { text: "GPU>1% vram>100mb" })
+    assert both.len() == 1 && both[0].index == 2
+    assert visible(rows, Query { text: "gpu>=1.5 vram<=100" }).len() == 1
+    assert visible(rows, Query { text: "gpu<=0% vram<1KiB" }).len() == 1
+    assert visible(rows, Query { text: "gpu>0 vram>=1GiB" }).len() == 1
+    assert visible(rows, Query { text: "gpu>=0" }).len() == 3
+    assert visible(rows, Query { text: "vram>=0" }).len() == 3
+    for bad in ["gpu>", "gpu<=2mb", "gpu>NaN", "vram<5%", "vram>1tib"] { assert !valid_search(bad) }
+    for order in [9u64, 10] {
+        let high = if order == 9 { 3u64 } else { 2u64 }
+        let down = visible(rows, Query { order })
+        let up = visible(rows, Query { order, reverse: false })
+        assert down[0].index == high && down[2].index == 1
+        assert up[0].index == 1 && up[2].index == high
+        assert down[3].index == 0 && down[4].index == 4 && down[5].index == 5
+        assert up[3].index == 0 && up[4].index == 4 && up[5].index == 5
     }
 }

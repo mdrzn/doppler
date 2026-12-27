@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: MIT
+namespace model
+
+/// Only members included in the view contribute to the totals. An agent
+/// root can be outside the current search. A project uses its largest member.
+pub struct Workload {
+    pub root: Item
+    pub name: str
+    pub project: str = ""
+    pub project_id: u64 = 0
+    pub members: Vec<Item> = []
+    pub cpu: f64 = 0.0
+    pub memory: u64 = 0
+    pub ports: Vec<u64> = []
+}
+
+// Both fields hold row indices in one source. The length of the source
+// denotes no known agent or project.
+@derive(Copy)
+priv struct Lineage {
+    priv agent: u64
+    priv project: u64
+}
+
+priv fn parent_index(source: Source, ids: Map<u64,u64>, i: u64) -> u64 {
+    let row = source.rows[i]
+    let n = source.rows.len()
+    if row.ppid == 0 || row.ppid == row.pid { return n }
+    let .Some(parent) = ids.lookup(row.ppid) else { return n }
+    if parent == n || (row.stamp != 0 && source.rows[parent].stamp > row.stamp) { return n }
+    parent
+}
+
+// Walk each parent edge once and propagate owners back down the path. A
+// second visit to an active row means the snapshot contains a cycle. The
+// lowest agent PID on that loop owns it. A known project still wins over
+// an inherited one at every row.
+priv fn lineages(source: Source, only: Option<u64>) -> Vec<Lineage> {
+    let n = source.rows.len()
+    let ids = Map.with_capacity<u64,u64>(n)
+    for i in 0..n {
+        let pid = source.rows[i].pid
+        // A duplicated PID is ambiguous as a parent.
+        let index = if ids.contains(pid) { n } else { i }
+        ids.insert(pid, index)
+    }
+    let none = Lineage { agent: n, project: n }
+    let owners = Vec.filled<Lineage>(n, none)
+    let state = Vec.filled<u8>(n, 0)
+    let path: Vec<u64> = []
+    let start = only ?? 0u64
+    let end = if only is .Some(_) { start + 1 } else { n }
+    for i in start..end {
+        if state[i] == 2 { continue }
+        let at = i
+        while at < n && state[at] == 0 {
+            state[at] = 1
+            path.push(at)
+            at = parent_index(source, ids, at)
+        }
+        let owner = if at < n { owners[at] } else { none }
+        if at < n && state[at] == 1 {
+            let j = at
+            loop {
+                let row = source.rows[j]
+                if owner.project == n && !row.project.is_empty() { owner.project = j }
+                if agent_name(row.name) && (owner.agent == n || row.pid < source.rows[owner.agent].pid) {
+                    owner.agent = j
+                }
+                j = parent_index(source, ids, j)
+                if j == at { break }
+            }
+        }
+        while (try path.pop()) is .Ok(j) {
+            let row = source.rows[j]
+            if owner.agent == n && agent_name(row.name) { owner.agent = j }
+            if !row.project.is_empty() { owner.project = j }
+            owners[j] = owner
+            state[j] = 2
+        }
+    }
+    owners
+}
+
+/// Index of the outermost coding agent responsible for a process.
+pub fn agent_owner(source: Source, index: u64) -> Option<u64> {
+    if index >= source.rows.len() { return .None }
+    let owner = lineages(source, .Some(index))[index].agent
+    if owner == source.rows.len() { .None } else { .Some(owner) }
+}
+
+@derive(std.Eq, std.Hash)
+priv struct WorkKey {
+    priv name: str
+    priv id: u64
+}
+
+priv fn collect_workloads(mut out: Vec<Workload>, source: Source, items: Vec<Item>, agents: bool) {
+    if !agents && !(source.rows.any { row => !row.project.is_empty() }) { return }
+    let n = source.rows.len()
+    let lineage = lineages(source, .None)
+    let seen = Vec.filled<bool>(n, false)
+    let slots = Map.new<WorkKey,u64>()
+    for it in items {
+        if seen[it.index] { continue }
+        seen[it.index] = true
+        let root = if agents { lineage[it.index].agent } else { lineage[it.index].project }
+        if root == n { continue }
+        let row = source.rows[root]
+        let key = if agents { WorkKey { name: "", id: root } }
+            else { WorkKey { name: row.project.clone(), id: row.project_id } }
+        let slot = if slots.lookup(key) is .Some(k) { k } else {
+            let k = out.len()
+            slots.insert(move key, k)
+            let workload = Workload {
+                root: Item { source: it.source, index: root },
+                name: if agents { row.name.clone() } else { row.project.clone() }
+            }
+            let project = lineage[root].project
+            if project < n {
+                workload.project = source.rows[project].project.clone()
+                workload.project_id = source.rows[project].project_id
+            }
+            out.push(move workload)
+            k
+        }
+        out[slot].members.push(it)
+    }
+}
+
+priv fn summarize(mut workload: Workload, source: Source, agents: bool) {
+    workload.members.sort_by(|a: Item, b: Item| -> std.Ordering {
+        let left = source.rows[a.index]
+        let right = source.rows[b.index]
+        if left.memory != right.memory { right.memory.cmp(left.memory) }
+        else if left.pid != right.pid { left.pid.cmp(right.pid) }
+        else { a.index.cmp(b.index) }
+    })
+    if !agents { workload.root = workload.members[0] }
+    let ports = Set.new<u64>()
+    for it in workload.members {
+        let row = source.rows[it.index]
+        if row.cpu.is_finite() && row.cpu > 0.0 { workload.cpu = std.num.min(workload.cpu + row.cpu, std.f64.MAX) }
+        workload.memory += std.num.min(row.memory, std.u64.MAX - workload.memory)
+        for socket in row.listeners {
+            if valid_port(socket.port) && ports.insert(socket.port) { workload.ports.push(socket.port) }
+        }
+    }
+    workload.ports.sort()
+}
+
+/// Group visible items by outermost agent, or by Git worktree within an
+/// environment. Resolve ancestry in the full snapshots before grouping.
+pub fn workloads(sources: Vec<Source>, items: Vec<Item>, agents: bool) -> Vec<Workload> {
+    let result: Vec<Workload> = []
+    let scoped: Vec<Vec<Item>> = []
+    for _ in sources { scoped.push([]) }
+    for it in items {
+        if it.source < sources.len() && it.index < sources[it.source].rows.len() {
+            scoped[it.source].push(it)
+        }
+    }
+    for i in 0..sources.len() {
+        if scoped[i].is_empty() { continue }
+        let first = result.len()
+        collect_workloads(mut result, sources[i], scoped[i], agents)
+        for j in first..result.len() { summarize(mut result[j], sources[i], agents) }
+    }
+    result.sort_by(|a: Workload, b: Workload| -> std.Ordering {
+        if a.memory != b.memory { b.memory.cmp(a.memory) }
+        else if a.name != b.name { a.name.cmp(b.name) }
+        else if a.root.source != b.root.source { a.root.source.cmp(b.root.source) }
+        else if a.project_id != b.project_id { a.project_id.cmp(b.project_id) }
+        else {
+            let rows = sources[a.root.source].rows
+            let x = rows[a.root.index].pid
+            let y = rows[b.root.index].pid
+            if x != y { x.cmp(y) } else { a.root.index.cmp(b.root.index) }
+        }
+    })
+    result
+}
+
+/// Resolve session ownership once for the whole port table. The returned
+/// indices are scoped to this source and this sample only.
+pub fn session_roots(source: Source) -> Vec<u64> {
+    let owners = lineages(source,.None)
+    [owner.agent for owner in owners]
+}

@@ -2,6 +2,7 @@
 namespace desktop
 
 priv enum Job {
+    Lookup(str)
     PollWsl(u64)
     EndTask { distro: str, pid: u64, stamp: u64 }
     Containers
@@ -10,6 +11,7 @@ priv enum Job {
 priv enum Update {
     Windows { source: model.Source, perf: model.Perf, requested: u64 }
     Linux { sources: Vec<model.Source>, requested: u64 }
+    Identified(host.FileUsers)
     Ended(str)
     Docker(model.Docker)
     Controlled { action: str, output: str }
@@ -31,8 +33,9 @@ priv fn sample_windows(move pipe: LocalPipe) needs { host.Win, host.Pdh } {
     defer host.release_perf(mut counters)
     let _ = host.perf(mut counters)
     while (try queue.recv()) is .Ok(requested) {
-        let source = host.windows(mut sampler)
         let perf = host.perf(mut counters)
+        let source = host.windows(mut sampler)
+        host.attach_gpu(counters,mut source)
         if out.send(Update.Windows { source: move source, perf, requested }) is .Err(_) { break }
     }
 }
@@ -43,12 +46,13 @@ priv linear struct Pipe {
     priv out: std.sync.Sink<Update>
 }
 
-priv fn sample(move pipe: Pipe) needs { std.sys.Process } {
+priv fn sample(move pipe: Pipe) needs { std.sys.Process, host.Restart } {
     let Pipe { queue, out, wsl, docker } = move pipe
     defer std.sync.Channel.release(move queue)
     defer std.sync.Sink.release(move out)
     while (try queue.recv()) is .Ok(job) {
         let item: Update = match job {
+            .Lookup(path) => .Identified(host.file_users(path))
             .PollWsl(requested) => .Linux { sources: host.wsl_sources(wsl), requested }
             .EndTask { distro, pid, stamp } => .Ended(host.end_wsl(wsl, distro, pid, stamp))
             .Containers => .Docker(host.containers(docker))
@@ -74,12 +78,16 @@ priv fn pump(mut s: Screen, hwnd: u64, updates: std.sync.Channel<Update>) -> boo
             .Windows { source, perf, requested } => {
                 s.win_busy = false
                 if !s.paused && requested == s.last_win {
+                    let mark = row_anchor(s)
+                    let focus = s.explore.focus
+                    compare_samples(mut s.book,s.sources[0],source,false,requested)
                     s.sources[0] = move source
                     s.perf = perf
-                    refresh(mut s)
                     capture_trends(mut s,0)
                     prune(mut s)
                     record(mut s)
+                    refresh(mut s)
+                    follow_row(mut s,mark,focus)
                     if s.picked is .Some(k) && !k.linux { sample_pick(mut s) }
                     check_memory(mut s,hwnd)
                 }
@@ -87,16 +95,32 @@ priv fn pump(mut s: Screen, hwnd: u64, updates: std.sync.Channel<Update>) -> boo
             .Linux { sources: rows, requested } => {
                 s.wsl_busy = false
                 if s.prefs.wsl && !s.paused && requested == s.last_linux {
+                    let mark = row_anchor(s)
+                    let focus = s.explore.focus
                     s.waiting = false
+                    let now = Win.clock()
+                    for guest in rows {
+                        for i in 1..s.sources.len() {
+                            if s.sources[i].name == guest.name {
+                                compare_samples(mut s.book,s.sources[i],guest,true,now)
+                                break
+                            }
+                        }
+                    }
                     s.sources.truncate(1)
                     for source in move rows { s.sources.push(move source) }
                     discard_inactive(mut s)
-                    record_guest(mut s,Win.clock())
+                    record_guest(mut s,now)
                     for i in 1..s.sources.len() { capture_trends(mut s,i) }
                     prune(mut s)
                     refresh(mut s)
+                    follow_row(mut s,mark,focus)
                     if s.picked is .Some(k) && k.linux { sample_pick(mut s) }
                 }
+            }
+            .Identified(found) => {
+                s.files.pending = false
+                if s.menu == 12 { s.files.data = move found } else { s.files = FileLookup {} }
             }
             .Ended(result) => {
                 notify(mut s, if result == "" { "Termination requested" } else { result })

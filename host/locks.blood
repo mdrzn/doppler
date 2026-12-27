@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+/// Match both fields against the live Windows sample. A PID alone can be reused.
+@derive(Copy)
+pub struct FileUser {
+    pub pid: u64
+    pub stamp: u64
+}
+
+pub struct FileUsers {
+    pub tasks: Vec<FileUser> = []
+    pub error: str = ""
+}
+
+// RM_PROCESS_INFO from RestartManager.h. FILETIME is two aligned DWORDs.
+// No application names, service names or session IDs leave the local buffer.
+@repr(C)
+priv struct AffectedApp {
+    priv pid: u32 = 0
+    priv birth_low: u32 = 0
+    priv birth_high: u32 = 0
+    priv app: [u16; 256] = [0u16; 256]
+    priv service: [u16; 64] = [0u16; 64]
+    priv state: [u32; 4] = [0u32; 4]
+}
+
+@target(os: "windows")
+pub shareable extern service Restart {
+    priv fn mapping(@ptr drive: [u16], @ptr mut dest: [u16], cap: u32) -> u32 = "QueryDosDeviceW"
+    priv fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    priv fn allocate(flags: u32, bytes: u64) -> u64 = "LocalAlloc"
+    priv fn release(ptr: u64) -> u64 = "LocalFree"
+    priv fn copy(dst: u64, @ptr src: [u16], bytes: u64) -> u64 = "memcpy"
+    priv fn open(mut session: u32, flags: u32, @ptr mut key: [u16]) -> u32 = "RmStartSession"
+    priv fn register(session: u32, n: u32, @ptr paths: [u64], apps: u32, keys: u64, services: u32, names: u64) -> u32 = "RmRegisterResources"
+    priv fn list(session: u32, mut needed: u32, mut count: u32, @ptr mut apps: [AffectedApp], mut flags: u32) -> u32 = "RmGetList"
+    priv fn finish(session: u32) -> u32 = "RmEndSession"
+}
+
+priv fn reserved_part(part: str) -> bool {
+    if part.is_empty() || part.ends_with(" ") || part.ends_with(".") { return true }
+    let dot = part.find(".") ?? part.len()
+    let base = std.text.ascii_lower_str(part[0..dot].trim())
+    for item in ["con","prn","aux","nul","conin$","conout$"] {
+        if item == base { return true }
+    }
+    if base.starts_with("com") || base.starts_with("lpt") {
+        let digit = base[3..base.len()]
+        return (digit.len() == 1 && std.text.is_ascii_digit(digit.byte(0))) ||
+            digit == "¹" || digit == "²" || digit == "³"
+    }
+    false
+}
+
+priv fn local_filename(path: str) -> bool {
+    if path.len() < 4 || path.len() > 1040 || path.byte(1) != ':' || path.byte(2) != '\\' { return false }
+    let drive = std.text.ascii_lower(path.byte(0))
+    if drive < 'a' || drive > 'z' { return false }
+    for i in 3..path.len() {
+        let c = path.byte(i)
+        if c < 32 || c == ':' || c == '/' || c == '"' || c == '|' ||
+            c == '<' || c == '>' || c == '*' || c == '?' { return false }
+    }
+    for part in path[3..path.len()].clone().split("\\") {
+        if reserved_part(part) { return false }
+    }
+    true
+}
+
+// Check the drive mapping before inspecting any path component. Only accept
+// direct local volumes. This excludes mapped network drives and SUBST aliases.
+priv fn local_volume(name: str) -> bool {
+    let prefix = r#"\Device\HarddiskVolume"#
+    name.starts_with(prefix) && name.len() > prefix.len() &&
+        name.skip_bytes(prefix.len(), std.text.is_ascii_digit) == name.len()
+}
+
+priv fn check_file(mut units: Vec<u16>) -> str needs { Restart } {
+    let drive = [units[0], units[1], 0u16]
+    let data: [u16;1024] = [0u16;1024]
+    let size = Restart.mapping(drive, mut data, 1024).to_u64()
+    let end = for j in 0..std.num.min(size,1024u64) { if data[j] == 0 { break j } } else { 0u64 }
+    if !local_volume(std.utf16.utf16_to_utf8_lossy(data[0..end])) {
+        return "Choose a file on a local Windows volume."
+    }
+    for i in 3..units.len() {
+        let c = units[i]
+        if c != 0 && c != 92 { continue }
+        units[i] = 0
+        let flags = Restart.attributes(units.view_of())
+        units[i] = c
+        if flags == 0xffff_ffff { return "The selected file is missing or inaccessible." }
+        // Reparse points, offline files and recall-on-open/data-access placeholders.
+        if (flags & (0x400 | 0x1000 | 0x40000 | 0x400000)) != 0 {
+            return "Choose a local file outside links, junctions and cloud placeholders."
+        }
+        let directory = (flags & 0x10) != 0
+        if directory != (c == 92) { return "Choose one existing file." }
+    }
+    ""
+}
+
+priv fn rm_users(data: [AffectedApp]) -> Vec<FileUser> {
+    let tasks: Vec<FileUser> = []
+    for app in data {
+        let pid = app.pid.to_u64()
+        let stamp = app.birth_low.to_u64() | (app.birth_high.to_u64() << 32)
+        if pid == 0 || stamp == 0 { continue }
+        if (tasks.any { t => t.pid == pid && t.stamp == stamp }) { continue }
+        tasks.push(FileUser { pid, stamp })
+    }
+    tasks
+}
+
+/// On-demand, best-effort snapshot for one file chosen by the user.
+/// Restart Manager reports affected processes. An empty list does not
+/// guarantee the file is unlocked. No handles are closed in other processes.
+pub fn file_users(path: str) -> FileUsers needs { Restart } {
+    if !local_filename(path) { return FileUsers { error: "Choose an absolute local Windows file path." } }
+    let units = std.utf16.utf8_to_utf16(path)
+    if units.len() >= 260 { return FileUsers { error: "Choose a file with a shorter path." } }
+    units.push(0u16)
+    let issue = check_file(mut units)
+    if !issue.is_empty() { return FileUsers { error: issue } }
+
+    // RmRegisterResources takes an array of pointers. Keep the UTF-16
+    // allocation valid until the session closes, including on failure.
+    let bytes = units.len() * 2
+    let address = Restart.allocate(0,bytes)
+    if address == 0 { return FileUsers { error: "Could not allocate the file name." } }
+    defer { let _ = Restart.release(address) }
+    let _ = Restart.copy(address,units.view_of(),bytes)
+    let session = 0u32
+    let key: [u16;33] = [0u16;33]
+    let start = Restart.open(mut session,0,mut key)
+    if start != 0 { return FileUsers { error: "Restart Manager could not start (Windows $start)." } }
+    defer { let _ = Restart.finish(session) }
+    let registered = Restart.register(session,1,[address],0,0,0,0)
+    if registered != 0 { return FileUsers { error: "Could not register the file (Windows $registered)." } }
+
+    let capacity = 8u32
+    for _ in 0u64..4 {
+        let data = [AffectedApp {} for _ in 0..capacity.to_u64()]
+        let count = capacity
+        let needed = 0u32
+        let flags = 0u32
+        let status = Restart.list(session,mut needed,mut count,mut data,mut flags)
+        if status == 0 && count <= capacity {
+            return FileUsers { tasks: rm_users(data[0..count.to_u64()]) }
+        }
+        if status != 234 { return FileUsers { error: "Could not check the file (Windows $status)." } }
+        if needed > 2048 { return FileUsers { error: "Too many processes are using this file." } }
+        capacity = std.num.min(2048u32, std.num.max(needed, capacity * 2))
+    }
+    FileUsers { error: "The list of file users changed. Try again." }
+}

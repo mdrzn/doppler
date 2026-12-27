@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+test "A file lookup accepts one absolute local path and rejects device aliases and streams" {
+    assert local_filename(r#"C:\temp\caffè & notes.txt"#)
+    assert local_filename(r#"d:\.git\index"#)
+    assert local_filename(r#"E:\archive\company.xyz"#)
+    for name in [
+        "", "x", "temp.txt", "C:temp.txt", "C:\\", "C:\\temp\\", "C:\\temp\\\\x",
+        "C:/temp/file", "D:\\foo\0bar", "D:\\foo\nbar", "C:\\a:b", "C:\\*.txt",
+        "D:\\temp\\..\\x", "D:\\.\\x", "D:\\temp.\\x", "D:\\temp \\x", "D:\\NUL",
+        "E:\\Com1.txt", "E:\\Aux .txt", "C:\\lpt².bin", "D:\\nul.txt\\x",
+        r#"\\?\C:\temp\file"#, r#"\\.\pipe\demo"#, r#"\\host\share\x"#
+    ] { assert !local_filename(name) }
+}
+
+test "Only a direct Windows disk volume qualifies for Restart Manager" {
+    assert local_volume(r#"\Device\HarddiskVolume12"#)
+    for mapping in [
+        "", r#"\Device\HarddiskVolume"#, r#"\Device\HarddiskVolume13\folder"#,
+        r#"\??\C:\folder"#, r#"\Device\Mup\host\share"#, r#"\Device\LanmanRedirector"#
+    ] { assert !local_volume(mapping) }
+}
+
+test "File users retain exact FILETIME values and distinguish recycled PIDs" {
+    let a = AffectedApp { pid: 40, birth_low: 0xffffffff, birth_high: 0x12345678 }
+    let b = AffectedApp { pid: 40, birth_high: 0x12345679 }
+    let entries = [a.clone(), a, AffectedApp { pid: 42 }, AffectedApp { birth_low: 7 }, b]
+    let tasks = rm_users(entries)
+    assert tasks.len() == 2
+    assert tasks[0].pid == 40 && tasks[0].stamp == 0x12345678_ffffffff
+    assert tasks[1].pid == 40 && tasks[1].stamp == 0x12345679_00000000
+}
+
+@target(os: "windows")
+test "A nonlocal path never starts a Restart Manager lookup" {
+    provide { Restart } {
+        let result = file_users(r#"\\server\share\file.txt"#)
+        assert !result.error.is_empty() && result.tasks.is_empty()
+        let deep = "C:\\"
+        for _ in 0u64..130 { deep.push("éé") }
+        let long = file_users(deep)
+        assert !long.error.is_empty() && long.tasks.is_empty()
+    }
+}

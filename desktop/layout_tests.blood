@@ -71,3 +71,86 @@ test "A hidden window renders process, inspector, menu and chart controls at dif
         }
     }
 }
+
+@target(os: "windows")
+test "A hidden window follows agent to port to inspector and tests historical and file panels" {
+    provide { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.SystemEnv, std.sys.SystemFs, std.sys.Threads.Live } {
+        let token = 0u64
+        assert Win.gd_start(mut token,GdiInput {},0) == 0
+        defer Win.gd_stop(token)
+        let hwnd = open_window()
+        assert hwnd != 0
+        defer { let _ = Win.close(hwnd) }
+        let icons = AppIcons {}
+        defer release_icons(mut icons)
+        let surface = Surface {}
+        defer dispose_surface(mut surface)
+        let queue = std.sync.Channel.new<Job>(4)
+        defer std.sync.Channel.release(move queue)
+        let jobs = queue.sink()
+        defer std.sync.Sink.release(move jobs)
+        let s = session_sample()
+        s.perf.gpu = 17.0
+        s.sources[0].rows[0].gpu = 17.0
+        s.sources[0].rows[1].vram = 80000000
+        record(mut s)
+        let dpi = Win.dpi(hwnd).to_i32()
+        for width in [548i32,770,1280,1930] {
+            let h = if width < 600 { 465i32 } else { 776i32 }
+            assert Win.top(hwnd,0,0,0,width*dpi/96+25,h*dpi/96+14,22) != 0
+            activate(mut s,hwnd,3,h,jobs)
+            let hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,1000) && center_works(hits,1001)
+            if width > 1000 { assert center_works(hits,294) && center_works(hits,295) }
+            activate(mut s,hwnd,1000,h,jobs)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,96) && s.items.len() == 2
+            if width > 1000 { assert center_works(hits,97) }
+            activate(mut s,hwnd,97,h,jobs)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,227) && center_works(hits,OPEN_ENDPOINT) && center_works(hits,COPY_ENDPOINT)
+            assert s.page == 6 && s.explore.sockets.len() == 2
+            if width > 1000 { assert center_works(hits,SESSION_LINK) }
+            activate(mut s,hwnd,1000,h,jobs)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,98)
+            assert selected_row(s) is .Some(it) && it.source == 1
+            s.menu = 2
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,228)
+            activate(mut s,hwnd,39,h,jobs)
+            activate(mut s,hwnd,98,h,jobs)
+            assert s.page == 6 && s.explore.sockets.len() == 2
+            activate(mut s,hwnd,227,h,jobs)
+            assert s.explore.sockets.len() == 5
+            activate(mut s,hwnd,56,h,jobs)
+            activate(mut s,hwnd,273,h,jobs)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,274) && center_works(hits,275) && center_works(hits,280)
+            activate(mut s,hwnd,275,h,jobs)
+            assert !s.book.by_activity && s.menu == 9
+            activate(mut s,hwnd,280,h,jobs)
+            assert s.picked is .Some(key) && key.pid == 3000
+            s.menu = 12
+            s.files = FileLookup { label: "sample.txt" }
+            s.files.data.tasks.push(host.FileUser { pid: 18, stamp: 10 })
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,700) && center_works(hits,295)
+            activate(mut s,hwnd,700,h,jobs)
+            assert s.picked is .Some(k) && !k.linux && k.pid == 18
+            activate(mut s,hwnd,294,h,jobs)
+            for letter in [103u64,112,117] { palette_type(mut s,letter) }
+            activate(mut s,hwnd,298,h,jobs)
+            assert s.query.text == "gpu>1%" && s.items.len() == 1
+            let gone = measure_task(s.sources[0],0,false)
+            gone.key.stamp = 5
+            s.book.events.push(Change { kind: STOPPED, task: move gone, clock: 10 })
+            activate(mut s,hwnd,95,h,jobs)
+            activate(mut s,hwnd,1000,h,jobs)
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert s.menu == 13 && center_works(hits,39) && !center_works(hits,30)
+            activate(mut s,hwnd,39,h,jobs)
+            assert Win.visible(hwnd) == 0
+        }
+    }
+}

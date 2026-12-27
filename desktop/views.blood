@@ -158,5 +158,5 @@ priv fn prefs_page(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
         setting(c,s,mut hits,i,x,y,width,step)
     }
     let bottom = top+step*(if spacious { 4i32 } else { 7i32 })+8
-    label(c,left,bottom,w,34,"Doppler  0.2.0    ·    Windows x64    ·    Built with Blood    ·    MIT",11,MUTED,0)
+    label(c,left,bottom,w,34,"Doppler  0.3.0    ·    Windows x64    ·    Built with Blood    ·    MIT",11,MUTED,0)
 }

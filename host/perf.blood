@@ -14,10 +14,17 @@ pub shareable extern service Pdh {
     fn open(source: u64, user: u64, mut query: u64) -> u32 = "PdhOpenQueryW"
     fn add(query: u64, @ptr path: [u16], user: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW"
     fn collect(query: u64) -> u32 = "PdhCollectQueryData"
+    fn now(mut time: u64) = "GetSystemTimePreciseAsFileTime"
     fn single(counter: u64, format: u32, kind: u64, mut output: PdhValue) -> u32 = "PdhGetFormattedCounterValue"
     fn many(counter: u64, format: u32, mut bytes: u32, mut count: u32, @ptr mut out: [u64]) -> u32 = "PdhGetFormattedCounterArrayW"
     fn to_utf8(cp: u32, flags: u32, source: u64, len: i32, @ptr mut output: [u8], cap: i32, fallback: u64, used: u64) -> i32 = "WideCharToMultiByte"
     fn close(query: u64) -> u32 = "PdhCloseQuery"
+}
+
+@derive(Copy)
+priv struct GpuProcess {
+    priv busy: f64 = -1.0
+    priv dedicated: i64 = -1
 }
 
 pub struct Counters {
@@ -27,6 +34,10 @@ pub struct Counters {
     priv inbound: u64 = 0
     priv outbound: u64 = 0
     priv engines: u64 = 0
+    priv dedicated: u64 = 0
+    priv previous: u64 = 0
+    priv collected: u64 = 0
+    priv processes: Map<u64, GpuProcess> = Map.new()
     // Reuse a single aligned array across counters and polling cycles.
     priv buffer: Vec<u64> = []
 }
@@ -81,58 +92,123 @@ priv fn pdh_engine(name: str) -> str {
     name[start..end].clone()
 }
 
-priv fn pdh_sum(buffer: Vec<u64>, count: u64, gpu: bool) -> Option<f64> needs { Pdh } {
-    if count > buffer.len() / 3 { return .None }
+// The only supported instances have a decimal process ID and an adapter
+// LUID. Ignore totals, malformed names and reserved system process IDs.
+priv fn pdh_pid(name: str) -> u64 {
+    if !name.starts_with("pid_") || !name.contains("_phys_") { return 0 }
+    let end = name.find("_luid_") ?? 0
+    if end <= 4 || end > 14 { return 0 }
+    for i in 4..end {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return 0 }
+    }
+    let pid = std.num.parse_u64(name[4..end]) ?? return 0
+    if pid > 4 && pid <= std.u32.MAX.to_u64() { pid } else { 0 }
+}
+
+priv fn gpu_memory(mut processes: Map<u64, GpuProcess>, name: str, bytes: f64) {
+    let pid = pdh_pid(name)
+    if pid == 0 || !bytes.is_finite() || bytes < 0.0 || bytes >= std.i64.MAX.to_f64() { return }
+    let usage = processes.lookup(pid) ?? GpuProcess {}
+    let previous = std.num.max(usage.dedicated, 0)
+    let amount = bytes.to_i64()
+    if amount > std.i64.MAX - previous { return }
+    usage.dedicated = previous + amount
+    processes.insert(pid, usage)
+}
+
+priv fn gpu_engine(mut processes: Map<u64, GpuProcess>, mut engines: Map<str, f64>, name: str, value: f64) -> f64 {
+    if !value.is_finite() || value < 0.0 { return -1.0 }
+    let engine = pdh_engine(name)
+    if engine.is_empty() { return -1.0 }
+    let pid = pdh_pid(name)
+    if pid != 0 {
+        let usage = processes.lookup(pid) ?? GpuProcess {}
+        if value > usage.busy {
+            usage.busy = std.num.min(value, 100.0)
+            processes.insert(pid, usage)
+        }
+    }
+    // Zero confirms that a PID has a valid sample, but cannot change a
+    // machine-wide engine total.
+    if value == 0.0 { return 0.0 }
+    let total = std.num.min((engines.lookup(engine) ?? 0.0) + value, 100.0)
+    engines.insert(engine, total)
+    total
+}
+
+// x64 PDH_FMT_COUNTERVALUE_ITEM_W occupies three 64-bit words: the name
+// pointer, a DWORD status plus padding and the formatted double value.
+priv fn pdh_item(buffer: Vec<u64>, i: u64) -> Option<f64> {
+    let status = (buffer[3 * i + 1] & 0xffff_ffff).to_u32()
+    let value = std.f64.from_bits(buffer[3 * i + 2])
+    if pdh_valid(status, value) { .Some(value) } else { .None }
+}
+
+priv fn gpu_engines(buffer: Vec<u64>, count: u64, mut processes: Map<u64, GpuProcess>) -> f64 needs { Pdh } {
     let totals: Map<str, f64> = Map.new()
+    let busiest: f64 = -1.0
+    for i in 0..count {
+        let .Some(value) = pdh_item(buffer, i) else { continue }
+        let busy = gpu_engine(mut processes, mut totals, pdh_name(buffer[3 * i]), value)
+        busiest = std.num.max(busiest, busy)
+    }
+    busiest
+}
+
+priv fn network(counter: u64, mut data: Vec<u64>) -> Option<f64> needs { Pdh } {
+    let count = pdh_array(counter, 512, mut data)
     let any = false
     let result = 0.0
     for i in 0..count {
-        // x64 PDH_FMT_COUNTERVALUE_ITEM_W occupies three 64-bit words:
-        // the name pointer, a DWORD status plus padding and the double.
-        let status = (buffer[3 * i + 1] & 0xffff_ffff).to_u32()
-        let value = std.f64.from_bits(buffer[3 * i + 2])
-        if !pdh_valid(status, value) { continue }
-        // Most GPU counters are idle. Once a real instance is known to
-        // exist, zero cannot change either the sum or the busiest engine.
+        let .Some(value) = pdh_item(data, i) else { continue }
         if any && value == 0.0 { continue }
-        let name = pdh_name(buffer[3 * i])
+        let name = pdh_name(data[3 * i])
         if name.is_empty() || name == "_Total" { continue }
-        if gpu {
-            let engine = pdh_engine(name)
-            if engine.is_empty() { continue }
-            let busy = (totals.lookup(engine) ?? 0.0) + value
-            totals.insert(engine, busy)
-            result = std.num.max(result, std.num.min(busy, 100.0))
-        } else {
-            result += value
-        }
+        result += value
         any = true
     }
     if any && result.is_finite() { .Some(result) } else { .None }
 }
 
-priv fn pdh_array(counter: u64, gpu: bool, mut data: Vec<u64>) -> Option<f64> needs { Pdh } {
-    if counter == 0 { return .None }
-    let initial = if gpu { 16_384u64 } else { 512u64 }
+priv fn pdh_array(counter: u64, initial: u64, mut data: Vec<u64>) -> u64 needs { Pdh } {
+    if counter == 0 { return 0 }
     let size = std.num.max(initial, data.len())
     while size <= 524_288 {
         if data.len() < size { data = Vec.filled<u64>(size, 0) }
         let bytes = (size * 8).to_u32()
         let count = 0u32
         let rc = Pdh.many(counter, PDH_DOUBLE, mut bytes, mut count, mut data)
-        if rc == 0 { return pdh_sum(data, count.to_u64(), gpu) }
-        if rc != PDH_MORE { return .None }
+        if rc == 0 && count.to_u64() <= data.len() / 3 { return count.to_u64() }
+        if rc != PDH_MORE { return 0 }
         // The instance list can change between calls. Retry with bounded
         // geometric growth independently of PDH's second size estimate.
         size *= 2
     }
-    .None
+    0
+}
+
+/// Apply the last local PDH sample. Dedicated bytes are instantaneous.
+/// Utilization needs the same process to predate both ends of the interval.
+pub fn attach_gpu(c: Counters, mut src: model.Source) {
+    if src.name != "Windows" { return }
+    for i in 0..src.rows.len() {
+        src.rows[i].gpu = -1.0
+        src.rows[i].vram = -1
+        let stamp = src.rows[i].stamp
+        if stamp == 0 || stamp >= c.collected || src.rows[i].state == "Restricted" { continue }
+        let .Some(usage) = c.processes.lookup(src.rows[i].pid) else { continue }
+        src.rows[i].vram = usage.dedicated
+        if stamp < c.previous && c.previous < c.collected { src.rows[i].gpu = usage.busy }
+    }
 }
 
 /// Keep the same query between samples. Rate counters require two readings.
 /// Missing drivers or unavailable counters leave only their own metric unset.
 pub fn perf(mut c: Counters) -> model.Perf needs { Pdh } {
     let result = model.Perf {}
+    c.processes.clear()
+    c.previous = c.collected
+    c.collected = 0
     if c.query == 0 {
         let handle = 0u64
         if Pdh.open(0, 0, mut handle) != 0 { return result }
@@ -142,21 +218,34 @@ pub fn perf(mut c: Counters) -> model.Perf needs { Pdh } {
         c.inbound = pdh_add(handle, r#"\Network Interface(*)\Bytes Received/sec"#)
         c.outbound = pdh_add(handle, r#"\Network Interface(*)\Bytes Sent/sec"#)
         c.engines = pdh_add(handle, r#"\GPU Engine(*)\Utilization Percentage"#)
-        let _ = Pdh.collect(handle)
+        c.dedicated = pdh_add(handle, r#"\GPU Process Memory(*)\Dedicated Usage"#)
+        Pdh.now(mut c.collected)
+        if Pdh.collect(handle) != 0 { c.collected = 0 }
         return result
     }
+    // Process creation times are UTC FILETIMEs. PDH query timestamps use
+    // local time, so record a UTC cutoff just before collecting instead.
+    let at = 0u64
+    Pdh.now(mut at)
     if Pdh.collect(c.query) != 0 { return result }
+    c.collected = at
     if pdh_value(c.reads) is .Some(read) && pdh_value(c.writes) is .Some(write) {
         result.disk_read = read
         result.disk_write = write
         result.disk_ok = true
     }
-    if pdh_array(c.inbound, false, mut c.buffer) is .Some(received) && pdh_array(c.outbound, false, mut c.buffer) is .Some(sent) {
+    if network(c.inbound, mut c.buffer) is .Some(received) && network(c.outbound, mut c.buffer) is .Some(sent) {
         result.received = received
         result.sent = sent
         result.net_ok = true
     }
-    result.gpu = pdh_array(c.engines, true, mut c.buffer) ?? -1.0
+    let engines = pdh_array(c.engines, 16_384, mut c.buffer)
+    result.gpu = gpu_engines(c.buffer, engines, mut c.processes)
+    let memory = pdh_array(c.dedicated, 512, mut c.buffer)
+    for i in 0..memory {
+        let .Some(value) = pdh_item(c.buffer, i) else { continue }
+        gpu_memory(mut c.processes, pdh_name(c.buffer[3 * i]), value)
+    }
     result
 }
 

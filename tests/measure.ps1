@@ -6,9 +6,11 @@ param(
     [string] $Folder,
     [ValidateRange(10,3600)][int] $Seconds = 60,
     [ValidateRange(3,60)][int] $Warmup = 12,
-    [ValidateRange(0,600)][int] $MessageBatches = 0
+    [ValidateRange(0,600)][int] $MessageBatches = 0,
+    [switch] $Exercise
 )
 $ErrorActionPreference = 'Stop'
+if ($Exercise -and $MessageBatches) { throw 'Run navigation and message latency tests separately.' }
 if (!$Folder) { $Folder = Join-Path (Split-Path -Parent $PSScriptRoot) 'dist' }
 $Folder = (Resolve-Path -LiteralPath $Folder).ProviderPath
 $exe = Get-Item -LiteralPath (Join-Path $Folder 'Doppler.exe')
@@ -65,6 +67,25 @@ public static class DopplerBench {
                 && client.right == 1800 && client.bottom == 1150;
         } finally { if (old != IntPtr.Zero) SetThreadDpiAwarenessContext(old); }
     }
+    // Exercise only the window created by this run. Keep the desktop
+    // pointer, foreground window and physical keyboard state untouched.
+    public static bool Resize(IntPtr w, int pid, int width, int height) {
+        if (!Owned(w,pid)) return false;
+        IntPtr old = SetThreadDpiAwarenessContext(new IntPtr(-4));
+        try { return SetWindowPos(w,IntPtr.Zero,-26000,-26000,width,height,20); }
+        finally { if (old != IntPtr.Zero) SetThreadDpiAwarenessContext(old); }
+    }
+    public static void Click(IntPtr w, int pid, int x, int y) {
+        if (!Owned(w,pid)) throw new InvalidOperationException("Window ownership changed");
+        int dpi = GetDpiForWindow(w);
+        var lp = new IntPtr((x*dpi/96) | ((y*dpi/96) << 16));
+        if (!PostMessage(w,0x201,new IntPtr(1),lp) || !PostMessage(w,0x202,IntPtr.Zero,lp))
+            throw new InvalidOperationException("Could not post a click");
+    }
+    public static void Key(IntPtr w, int pid, int key) {
+        if (!Owned(w,pid) || !PostMessage(w,0x100,new IntPtr(key),IntPtr.Zero))
+            throw new InvalidOperationException("Could not post a keystroke");
+    }
     public static void Close(IntPtr w, int pid) {
         if (Owned(w,pid)) PostMessage(w,16,IntPtr.Zero,IntPtr.Zero);
     }
@@ -112,6 +133,34 @@ try {
         } else { Start-Sleep -Seconds 1 }
         $app.Refresh()
         if ($app.HasExited) { throw 'Doppler exited unexpectedly' }
+        if ($Exercise -and ($i % 2) -eq 0) {
+            # One cycle spans 40 iterations. Use sidebar controls and
+            # navigation keys only. No process action is ever confirmed.
+            $j = $i % 40
+            $cycle = [int]([Math]::Floor($i/40))%3
+            if ($j -eq 0) {
+                [DopplerBench]::Key($win,$app.Id,27)
+                $width = @(1220,1920,4620)[$cycle]
+                if (![DopplerBench]::Resize($win,$app.Id,$width,1260)) {throw 'Resize failed'}
+            }
+            if ($j -in 0,10,14,20,24,28,32,36) {
+                [DopplerBench]::Key($win,$app.Id,27)
+                $row = @{0=80;10=121;14=162;20=205;24=243;28=287;32=82;36=82}
+                [DopplerBench]::Click($win,$app.Id,34,$row[$j])
+            }
+            if ($j -in 2,16,30) { [DopplerBench]::Key($win,$app.Id,40) }
+            if ($j -in 4,18) { [DopplerBench]::Key($win,$app.Id,34) }
+            if ($j -eq 6) { [DopplerBench]::Key($win,$app.Id,93) }
+            if ($j -in 8,22,26) { [DopplerBench]::Key($win,$app.Id,27) }
+            if ($j -eq 12) { [DopplerBench]::Key($win,$app.Id,13) }
+            if ($j -in 22,26) { [DopplerBench]::Key($win,$app.Id,40) }
+            if ($j -eq 34) { [DopplerBench]::Key($win,$app.Id,112) }
+            if ($j -eq 36) { [DopplerBench]::Key($win,$app.Id,32) }
+            if ($j -eq 38) { [DopplerBench]::Key($win,$app.Id,116) }
+            $v = [IntPtr]::Zero
+            $ok=[DopplerBench]::SendMessageTimeout($win,0,[IntPtr]::Zero,[IntPtr]::Zero,2,2500,[ref]$v)
+            if ($ok -eq [IntPtr]::Zero) {throw "Window blocked at step $i"}
+        }
         [pscustomobject]@{
             PrivateMiB = $app.PrivateMemorySize64 / 1MB
             WorkingMiB = $app.WorkingSet64 / 1MB
@@ -123,6 +172,7 @@ try {
     $cpu = $app.TotalProcessorTime.TotalSeconds - $startCpu
     $measurement = [ordered]@{
         Version = $exe.VersionInfo.ProductVersion
+        Exercise = [bool]$Exercise
         AppBytes = $exe.Length
         ProbeBytes = $probe.Length
         Dpi = [DopplerBench]::GetDpiForWindow($win)

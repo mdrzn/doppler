@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Every field is the left edge of its cell. A hidden column has zero
+// width, so rendering and hit testing can share these same boundaries.
+@derive(Copy)
+priv struct Columns {
+    priv x: i32
+    priv parent: i32
+    priv src: i32
+    priv pid: i32
+    priv cpu: i32
+    priv ram: i32
+    priv io: i32
+    priv extra: i32
+    priv gpu: i32
+    priv vram: i32
+    priv ports: i32
+    priv project: i32
+    priv end: i32
+    priv shown: u64
+}
+
+// Bits 0..11 use the sort indices. Bit 0 keeps a name-only layout distinct
+// from automatic mode (0). Bits 12..15 record the last column enabled.
+priv const COLUMN_BITS: u64 = 0xfff
+priv const DENSE_COLUMNS: u64 = 0x10000
+priv const TABLE_FIELDS: [u64;12] = [0,7,1,4,2,3,8,5,9,10,11,6]
+priv const FIELD_LABELS: [str;12] = ["Process name","Environment","CPU","Memory","PID","Threads",
+    "Project","Parent","I/O","GPU","VRAM","TCP ports"]
+priv const MENU_FIELDS: [u64;11] = [1,4,2,3,8,5,7,9,10,11,6]
+
+priv fn automatic_fields(w: i32, agents: bool) -> u64 {
+    let mask = 15u64 // Name, environment, CPU and memory
+    if w >= 500 { mask |= 1u64 << 4 }
+    if w >= 675 && (!agents || w < 748 || w >= 900) { mask |= 1u64 << 8 }
+    if (agents && w >= 748) || w >= 1560 { mask |= 1u64 << 6 }
+    if w >= 920 { mask |= 1u64 << 9 }
+    if w >= 1050 { mask |= 1u64 << 10 }
+    if w >= 1140 { mask |= 1u64 << 5 }
+    if w >= 1220 { mask |= 1u64 << 11 }
+    if w >= 1360 { mask |= 1u64 << 7 }
+    mask
+}
+
+priv fn column_layout(x: i32, w: i32, mask: u64, sort: u64, agents: bool) -> Columns {
+    let dense = (mask & DENSE_COLUMNS) != 0
+    let minimum: [i32;12] = if dense { [0,50,68,97,63,64,92,115,96,65,88,84] }
+        else { [0,50,68,97,69,76,108,140,104,68,90,86] }
+    let ideal: [i32;12] = if dense { [0,86,74,99,68,71,114,142,99,68,89,87] }
+        else { [0,std.num.max(128i32,w/9),std.num.max(124i32,w/10),std.num.max(150i32,w/8),
+            86,92,std.num.max(146i32,w/8),std.num.max(182i32,w/7),std.num.max(116i32,w/11),80,102,100] }
+    // Reserve room for the name and tree controls. Fill remaining space
+    // with the preferred column and sort key before the ordinary defaults.
+    let room = w-12-if dense { 156i32 } else { 173i32 }
+    let priority = (mask >> 12) & 15
+    let widths = [0i32;12]
+    let shown = 1u64
+    let grow = 0i32
+    let order = [priority,sort,2,3,1,4,if agents { 6u64 } else { 8u64 },8,9,10,11,6,5,7]
+    for k in order {
+        if k == 0 || k >= 12 { continue }
+        let bit = 1u64 << k
+        if (mask & bit) == 0 || (shown & bit) != 0 || room < minimum[k] { continue }
+        shown |= bit
+        widths[k] = minimum[k]
+        room -= minimum[k]
+        grow += ideal[k]-minimum[k]
+    }
+    let edge = [0i32;13]
+    edge[12] = x+w-12
+    for j in 0u64..11 {
+        let i = 11-j
+        let k = TABLE_FIELDS[i]
+        let extra = if widths[k] > 0 && grow > 0 {
+            std.num.min(grow,room)*(ideal[k]-minimum[k])/grow
+        } else { 0i32 }
+        edge[i] = edge[i+1]-widths[k]-extra
+    }
+    Columns { x, parent: edge[1], src: edge[2], pid: edge[3], cpu: edge[4], ram: edge[5],
+        io: edge[6], extra: edge[7], gpu: edge[8], vram: edge[9], ports: edge[10],
+        project: edge[11], end: edge[12], shown }
+}
+
+priv fn columns(x: i32, w: i32, agents: bool) -> Columns {
+    column_layout(x,w,automatic_fields(w,agents),3,agents)
+}
+
+// Keep the field behind an active sort visible in automatic mode, even
+// when opening the inspector temporarily narrows the process list.
+priv fn requested_fields(s: Screen, w: i32) -> u64 {
+    if s.prefs.columns != 0 { return s.prefs.columns }
+    let mask = automatic_fields(w,s.page == 2)
+    if s.query.order < 12 { mask |= 1u64 << s.query.order }
+    mask
+}
+
+priv fn list_columns(s: Screen, x: i32, w: i32) -> Columns {
+    column_layout(x,w,requested_fields(s,w),s.query.order,s.page == 2)
+}
+
+priv fn column_edges(b: Columns) -> [i32;13] {
+    [b.x,b.parent,b.src,b.pid,b.cpu,b.ram,b.io,b.extra,b.gpu,b.vram,b.ports,b.project,b.end]
+}
+
+priv fn column_action(mut s: Screen, id: u64) {
+    if id == 251 { s.prefs.columns = 0; return }
+    if id < 240 || id > 252 { return }
+    let w = workspace_width(s,std.num.max(528i32,s.host_width))
+    let flags = requested_fields(s,table_width(s,w))
+    if id == 252 {
+        s.prefs.columns = flags ^ DENSE_COLUMNS
+        return
+    }
+    let field = MENU_FIELDS[id-240]
+    let bit = 1u64 << field
+    if (flags & bit) == 0 {
+        flags = (flags & (COLUMN_BITS | DENSE_COLUMNS)) | (field << 12) | bit
+    } else {
+        flags &= ~bit
+        if ((flags >> 12) & 15) == field { flags &= COLUMN_BITS | DENSE_COLUMNS }
+    }
+    s.prefs.columns = flags | 1
+}
+
+priv fn column_options(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let w = std.num.min(526i32,c.full-44)
+    let h = std.num.min(390i32,c.h-BAR-28)
+    let x = (c.full-w)/2
+    let y = (c.h+BAR-h)/2
+    let span = table_width(s,workspace_width(s,c.full))
+    let automatic = s.prefs.columns == 0
+    let requested = requested_fields(s,span)
+    let hidden = (requested & COLUMN_BITS) & ~list_columns(s,0,span).shown
+    floating(c,mut hits,x,y,w,h)
+    label(c,x+22,y+12,w-142,30,"Process columns",4,PAPER,0)
+    label(c,x+w-125,y+12,103,30,if automatic { "Automatic" } else { "Custom" },2,if automatic { ICE } else { SOFT },2)
+    let note = if hidden != 0 { "Widen the process list to show the fields marked Hidden." }
+        else { "The last column you enable gets priority when space is limited." }
+    label(c,x+22,y+42,w-44,22,note,6,SOFT,0)
+    hairline(c,x+18,y+74,w-36,BORDER)
+    let step = (h-150)/6
+    let width = (w-40)/2
+    for i in 0u64..12 {
+        let left = x+14+(width+12)*(i/6).to_i32()
+        let top = y+80+step*(i%6).to_i32()
+        let id = if i == 11 { 252u64 } else { 240+i }
+        let bit = if i == 11 { DENSE_COLUMNS } else { 1u64 << MENU_FIELDS[i] }
+        let active = (requested & bit) != 0
+        let clipped = (hidden & bit) != 0
+        let text = if i == 11 { "Compact columns" } else { FIELD_LABELS[MENU_FIELDS[i]] }
+        let middle = top+step/2
+        if s.hovered == id { tile(c,left,top,width,step,6,BORDER) }
+        let fill = if active { RED } else { BG }
+        card(c,left+9,middle-9,18,18,4,fill,if active { RED } else { MUTED })
+        if active { symbol(c,14,left+9,middle-9,18,18,0xe73e,BG) }
+        label(c,left+38,top,width-45-if clipped { 62i32 } else { 0i32 },step,text,0,if active { PAPER } else { SOFT },0)
+        if clipped { label(c,left+width-65,top,55,step,"Hidden",2,AMBER,2) }
+        target(mut hits,id,left,top,width,step)
+    }
+    hairline(c,x+18,y+h-62,w-36,BORDER)
+    button(c,mut hits,251,x+22,y+h-47,137,"Use automatic",false,s.hovered)
+    button(c,mut hits,253,x+w-115,y+h-47,93,"Done",true,s.hovered)
+}

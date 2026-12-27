@@ -54,6 +54,7 @@ priv struct Handle { priv address: u64 }
 
 @target(os: "windows")
 pub shareable extern service Win {
+    priv fn tcp(@ptr mut table: [u32], mut bytes: u32, order: i32, family: u32, kind: u32, reserved: u32) -> u32 = "GetExtendedTcpTable"
     priv fn snapshot(flags: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot"
     priv fn first(handle: u64, mut entry: ProcessEntry) -> i32 = "Process32FirstW"
     priv fn next(handle: u64, mut entry: ProcessEntry) -> i32 = "Process32NextW"
@@ -63,7 +64,7 @@ pub shareable extern service Win {
     priv fn pid() -> u32 = "GetCurrentProcessId"
     priv fn times(handle: u64, mut born: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes"
     priv fn system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes"
-    priv fn now(mut time: u64) = "GetSystemTimeAsFileTime"
+    priv fn now(mut time: u64) = "GetSystemTimePreciseAsFileTime"
     priv fn memory(handle: u64, mut info: ProcessMemory, size: u32) -> i32 = "K32GetProcessMemoryInfo"
     priv fn io(handle: u64, mut info: ProcessIo) -> i32 = "GetProcessIoCounters"
     priv fn counter(mut ticks: u64) -> i32 = "QueryPerformanceCounter"
@@ -214,6 +215,13 @@ priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
         return out
     }
     defer { let _ = Win.close(snapshot) }
+    // Take both listener tables between the birth cutoff and handle checks.
+    // Only attach entries to a process verified alive across that interval.
+    let owners: Map<u64, Vec<model.Listener>> = Map.new()
+    let table = Vec.filled<u32>(1024, 0)
+    let v4 = read_listeners(mut owners, mut table, false)
+    let v6 = read_listeners(mut owners, mut table, true)
+    out.tcp_ok = v4 || v6
     let logon = current_logon()
     let frequency = 0u64
     if Win.frequency(mut frequency) == 0 { frequency = 0 }
@@ -227,6 +235,7 @@ priv fn sample(mut sampler: WinSampler) -> model.Source needs { Win } {
             let pid = entry.pid.to_u64()
             let row = model.Row { name, pid, ppid: entry.parent.to_u64(), threads: entry.threads.to_u64() }
             if inspect(mut row, sampler.previous.lookup(pid), elapsed, cutoff, logon, frequency) is .Some(reading) {
+                row.listeners = owned_listeners(mut owners, row, cutoff)
                 fresh.insert(pid, reading)
             } else {
                 row.state = "Restricted"

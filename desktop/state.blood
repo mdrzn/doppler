@@ -9,9 +9,11 @@ priv struct Preferences {
     priv wsl: bool = true
     priv alerts: bool = false
     priv compact: bool = false
+    priv columns: u64 = 0
     priv summary: bool = true
 }
 
+@derive(std.Eq)
 priv struct Pick {
     priv origin: str
     priv pid: u64
@@ -21,6 +23,11 @@ priv struct Pick {
 }
 
 priv struct Screen {
+    priv palette: Palette = Palette {}
+    priv files: FileLookup = FileLookup {}
+    priv trail: Option<Trail> = .None
+    priv explore: Explore = Explore {}
+    priv book: Ledger = Ledger {}
     priv sources: Vec<model.Source> = []
     priv perf: model.Perf = model.Perf {}
     priv docker: model.Docker = model.Docker {}
@@ -119,8 +126,15 @@ priv fn selected_row(s: Screen) -> Option<model.Item> {
 }
 
 priv fn refresh(mut s: Screen) {
+    // A listener can move to another row between mouse down and mouse up.
+    if s.pressed >= COPY_ENDPOINT { s.pressed = 0 }
     s.query.agents = s.page == 2
-    s.items = model.visible(s.sources, s.query)
+    if s.page == 7 { s.items.clear() }
+    else if s.page == 6 && port_number(s.query.text) is .Some(_) {
+        let q = model.Query { scope: s.query.scope, origin: s.query.origin.clone() }
+        s.items = model.visible(s.sources,q)
+    } else { s.items = model.visible(s.sources, s.query) }
+    rebuild_explore(mut s)
     if s.grouped || split_groups(s) {
         if s.group_back && split_groups(s) {
             let original = model.Query { scope: s.group_scope, origin: s.group_origin.clone(),
@@ -138,7 +152,7 @@ priv fn refresh(mut s: Screen) {
         s.picked = .None
         if s.menu == 2 || s.menu == 4 { s.menu = 0 }
     }
-    if s.offset >= s.items.len() { s.offset = 0 }
+    if !exploring(s) && s.offset >= s.items.len() { s.offset = 0 }
 }
 
 priv fn toggle_page(mut s: Screen, page: u64) {
@@ -147,12 +161,14 @@ priv fn toggle_page(mut s: Screen, page: u64) {
     s.group_offset = 0
     s.group_focus = 0
     s.group_back = false
+    s.trail = .None
     s.page = page
+    s.explore = Explore {}
     s.menu = 0
     s.folds.clear()
     s.edit_at = 0
     s.anchor = 0
-    s.query = model.Query { tree: page == 2 }
+    s.query = model.Query {}
     s.offset = 0
     s.picked = .None
     s.search = false
@@ -217,12 +233,15 @@ priv fn record_guest(mut s: Screen, now: u64) {
     let src = if gi != 0 { s.sources[gi].name.clone() } else { "" }
     if src != s.guest_name {
         s.guest_name = move src
+        s.book.guest.clear()
         if s.history.len() > 2 {
             s.history[2].clear()
             s.elapsed[2].clear()
         }
     }
     if gi == 0 { return }
+    remember(mut s.book.guest,s.sources[gi],true,now,-1.0)
+    s.book.latest = std.num.max(s.book.latest,now)
     let point = share(s.sources[gi])
     add_sample(mut s,2,point,now)
 }
@@ -232,9 +251,14 @@ priv fn record(mut s: Screen) {
     let points: Vec<f64> = [s.sources[0].cpu, share(s.sources[0]), 0.0, std.num.max(0.0, h.gpu),
         h.disk_read, h.disk_write, h.received, h.sent]
     let now = s.last_win
+    remember(mut s.book.host,s.sources[0],false,now,-1.0)
+    // Invalid GPU intervals are skipped by the graph. Advance its ranking
+    // ring on precisely the same samples, even across a driver reset.
+    if h.gpu >= 0.0 { remember(mut s.book.graphics,s.sources[0],false,now,h.gpu) }
+    s.book.latest = std.num.max(s.book.latest,now)
     for i in 0u64..8 {
         if i == 2 { continue }
-        if i == 3 && h.gpu < 0.0 { continue }
+        if i == 3 && !(h.gpu >= 0.0) { continue }
         if (i == 4 || i == 5) && !h.disk_ok { continue }
         if i >= 6 && !h.net_ok { continue }
         add_sample(mut s,i,points[i],now)
@@ -297,6 +321,7 @@ priv fn has_children(s: Screen, index: u64) -> bool {
 }
 
 priv fn prune(mut s: Screen) {
+    prune_detached(mut s)
     let n = s.pinned.len()
     for i in 0..n {
         let k = n-1-i

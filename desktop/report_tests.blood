@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+test "JSON arguments fail closed on invalid searches, duplicates and missing values" {
+    assert report_options(["--json"]) is .Some(all) && !all.windows && all.query.is_empty()
+    assert report_options(["--json","--query","port:3000","--windows-only"]) is .Some(o) && o.windows && o.query == "port:3000"
+    assert report_options(["--json","--windows-only","--query","mem>50mb pid:9"]) is .Some(_)
+    assert report_options(["--json","--windows-only","--windows-only"]) is .None
+    assert report_options(["--json","--query","--windows-only"]) is .None
+    assert report_options(["--json","--query","port:0"]) is .None
+    assert report_options(["--json","--query"]) is .None
+    assert report_options(["--query","node"]) is .None
+}
+
+test "Filtered snapshots retain group ownership and errors without returning unmatched rows" {
+    let s = session_sample()
+    s.sources.push(model.Source { name: "Other", error: "Probe unavailable" })
+    let data = snapshot(s.sources.clone(),model.Perf {},"os:wsl port:3000")
+    assert data.sources[0].rows.is_empty() && data.sources[1].rows.len() == 1
+    assert data.sources[2].error == "Probe unavailable"
+    assert data.sessions.len() == 1 && data.projects.len() == 1
+    let session = data.sessions[0]
+    assert session.name == "codex" && session.root_pid == 7 && session.root_stamp == 10
+    assert session.pids.len() == 1 && session.pids[0] == 18 && session.memory == 320
+    assert session.ports.len() == 2 && session.cpu == 8.5
+    assert data.projects[0].project_id == 7 && data.projects[0].root_pid == 0
+    let .Ok(copy) = try std.json.decode<Snapshot>(std.json.encode(data)) else { assert false; return }
+    assert copy.sessions[0].environment == "Ubuntu" && copy.sources[1].rows[0].listeners[0].port == 3000
+}
+
+test "CLI file results report stale identities without disclosing unrelated process names" {
+    let s = session_sample()
+    let file = host.FileUsers { tasks: [host.FileUser { pid: 18,stamp: 10 },
+        host.FileUser { pid: 3000,stamp: 1 }, host.FileUser { pid: 20,stamp: 21 }] }
+    let report = file_report(s.sources[0],file)
+    assert report.users.len() == 3 && report.users[0].live && report.users[0].name == "node.exe"
+    assert !report.users[1].live && report.users[1].name.is_empty()
+    assert !report.users[2].live && !std.json.encode(report).contains("python")
+    let error = file_report(s.sources[0],host.FileUsers { error: "Not available" })
+    assert error.error == "Not available" && error.users.is_empty()
+}

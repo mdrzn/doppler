@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv const COPY_ENDPOINT: u64 = 30_000_000
+priv const OPEN_ENDPOINT: u64 = 40_000_000
+priv const SESSION_LINK: u64 = 50_000_000
+
+priv fn explore_header(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let x = main_x(c.w)
+    let w = c.w-x-gap(c.w)
+    let hide = w < 570 && (s.search || s.query.text != "")
+    let title = NAMES[s.page]
+    let end = x+measure(c,title,3)+14
+    if !hide {
+        label(c,x,BAR,w-112,SUBHEAD-BAR,title,3,PAPER,0)
+        if w >= 550 { badge(c,end,73,"${explore_count(s)}",SOFT) }
+    }
+    let right = x+w
+    if s.page != 7 {
+        let color = if s.hovered == 19 || s.menu == 8 { HOVER } else { PANEL }
+        card(c,right-35,67,35,35,8,color,BORDER)
+        glyph(c,right-35,67,35,35,0xe71c,SOFT)
+        target(mut hits,19,right-35,67,35,35)
+        right -= 45
+    }
+    let width = if hide { right-x } else { std.num.min(375i32,right-end-67) }
+    if width >= 130 { search_box(c,s,mut hits,right-width,67,width) }
+    else { tool(c,s,mut hits,10,right-35,67,35,0xe721,false) }
+}
+
+priv fn work_banner(c: Canvas, s: Screen, x: i32, w: i32) needs { Win } {
+    let tasks = 0u64
+    let listening = 0u64
+    let peak = 0u64
+    let ram = 0u64
+    for g in s.explore.groups {
+        tasks += g.members.len()
+        peak = std.num.max(peak,g.memory)
+        ram += std.num.min(g.memory,std.u64.MAX-ram)
+        for it in g.members {
+            if !s.sources[it.source].rows[it.index].listeners.is_empty() { listening += 1 }
+        }
+    }
+    let n = s.explore.groups.len()
+    let parts = if w < 570 { 2i32 } else { 3i32 }
+    let a = x+std.num.min(w/2,360i32)
+    let labels = ["Processes","Listening","Largest group"]
+    let vals = ["$tasks","$listening",mem(peak)]
+    card(c,x,118,w,73,9,PANEL,EDGE)
+    label(c,x+17,126,a-x-32,21,"Memory by group",2,SOFT,0)
+    if a-x > 250 { label(c,x+137,126,a-x-158,21,mem(ram),8,PAPER,2) }
+    let span = a-x-37
+    tile(c,x+17,158,span,9,3,EDGE)
+    let done = 0.0
+    if ram > 0 {
+        for k in 0..std.num.min(n,12u64) {
+            let at = (done*span.to_f64()).to_i32()
+            done = std.num.min(1.0,done+s.explore.groups[k].memory.to_f64()/ram.to_f64())
+            let end = (done*span.to_f64()).to_i32()
+            let ink = [RED,ICE,MINT,LILAC,AMBER,SOFT][k%6]
+            if end-at > 2 { tile(c,x+17+at,158,end-at-1,9,2,ink) }
+        }
+    }
+    for j in 0i32..parts {
+        let start = a+(x+w-a)*j/parts
+        let width = (x+w-a)/parts
+        divider(c,start,132,44,BORDER)
+        label(c,start+5,126,width-10,21,labels[j.to_u64()],2,SOFT,1)
+        label(c,start+5,148,width-10,31,vals[j.to_u64()],4,if j == 1 { MINT } else { PAPER },1)
+    }
+}
+
+priv fn port_list(ports: Vec<u64>) -> str {
+    if ports.is_empty() { return "—" }
+    let text = ""
+    for i in 0..std.num.min(ports.len(),3u64) {
+        if i > 0 { text.push("  ") }
+        text.push(":${ports[i]}")
+    }
+    if ports.len() > 3 { text.push("  +${ports.len()-3}") }
+    text
+}
+
+priv fn explore_sort(c: Canvas, s: Screen, mut hits: Vec<Hit>, field: u64, x: i32, y: i32, width: i32,
+    text: str, right: bool) needs { Win } {
+    if width <= 0 { return }
+    let id = 220+field
+    let on = s.explore.order == field
+    let shift = if on { 18i32 } else { 0i32 }
+    if s.hovered == id { tile(c,x,y,width,34,6,HOVER) }
+    label(c,x+6,y,width-12-shift,34,text,2,if on { PAPER } else { SOFT },if right { 2u32 } else { 0u32 })
+    if on {
+        let left = if right { x+width-19 } else { x+measure(c,text,2)+10 }
+        let up = (s.page == 6 || field == 1) != s.explore.reverse
+        symbol(c,14,left,y,14,34,if up { 0xe74au16 } else { 0xe74bu16 },RED)
+    }
+    target(mut hits,id,x,y,width,34)
+}
+
+priv fn explore_line(c: Canvas, s: Screen, mut hits: Vec<Hit>, k: u64, x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    let id = 1000+k
+    if s.explore.focus == k+1 { tile(c,x,y,w,h-1,6,0x38262a); tile(c,x,y+6,3,h-13,1,RED) }
+    else if s.hovered == id { tile(c,x,y,w,h-1,6,HOVER) }
+    else { hairline(c,x+9,y+h-1,w-18,0x22242b) }
+    target(mut hits,id,x,y,w,h)
+}
+
+priv fn workload_list(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons,
+    x: i32, w: i32, top: i32, first: u64, end: u64) needs { Win, IconApi } {
+    if top == 240 { work_banner(c,s,x,w) }
+    let y = top-36
+    let step = explore_step(s)
+    let compact = w < 620
+    let ram = x+w-if compact { 112i32 } else { std.num.max(143i32,w/6) }
+    let cpu = ram-if compact { 72i32 } else { std.num.max(83i32,w/10) }
+    let count = cpu-if compact { 0i32 } else { std.num.max(90i32,w/10) }
+    let port = count-if w < 820 { 0i32 } else { w/6 }
+    let env = port-if compact { 45i32 } else { std.num.max(117i32,w/6) }
+    let agent = s.page == 2
+    explore_sort(c,s,mut hits,1,x+8,y,env-x-8,if agent { "Agent" } else { "Worktree" },false)
+    label(c,env+6,y,port-env-10,34,if compact { "OS" } else { "Environment" },2,SOFT,0)
+    label(c,port+6,y,count-port-11,34,"TCP ports",2,SOFT,0)
+    explore_sort(c,s,mut hits,2,count,y,cpu-count,"Tasks",true)
+    explore_sort(c,s,mut hits,3,cpu,y,ram-cpu,"CPU",true)
+    explore_sort(c,s,mut hits,0,ram,y,x+w-ram-20,"Memory",true)
+    for k in first..end {
+        let g = s.explore.groups[k]
+        let src = s.sources[g.root.source]
+        let r = src.rows[g.root.index]
+        let line = top+(k-first).to_i32()*step
+        let mid = line+step/2
+        explore_line(c,s,mut hits,k,x,line,w,step)
+        if top == 240 && k < 12 { tile(c,x+1,mid-10,3,20,1,[RED,ICE,MINT,LILAC,AMBER,SOFT][k%6]) }
+        if agent { process_mark(c,r,g.root.source == 0,x+15,mid-12,24,mut icons) }
+        else { glyph(c,x+12,line,29,step,0xe8b7,AMBER) }
+        label(c,x+50,mid-21,env-x-54,22,g.name,1,PAPER,0)
+        let context = if agent && !g.project.is_empty() { g.project.clone() } else if agent { "PID ${r.pid}" } else { r.name.clone() }
+        let suffix = if compact { "  ·  ${g.members.len()} tasks" } else if agent && !g.project.is_empty() { "  ·  PID ${r.pid}" }
+            else if !agent && g.project_id != 0 {
+                for other in s.explore.groups {
+                    if other.root.source == g.root.source && other.name == g.name && other.project_id != g.project_id {
+                        break "  ·  #${g.project_id%10000}"
+                    }
+                } else { "" }
+            } else { "" }
+        label(c,x+50,mid,env-x-54,21,"$context$suffix",11,MUTED,0)
+        environment(c,env+6,mid-12,port-env-10,src.name,g.root.source == 0)
+        if count > port { label(c,port+6,line,count-port-12,step,port_list(g.ports),16,if g.ports.is_empty() { MUTED } else { MINT },0) }
+        label(c,count,line,cpu-count-6,step,"${g.members.len()}",7,SOFT,2)
+        label(c,cpu,line,ram-cpu-6,step,"${num1(g.cpu)}%",8,if g.cpu >= 1.0 { RED } else { SOFT },2)
+        label(c,ram,line,x+w-ram-26,step,mem(g.memory),8,PAPER,2)
+        symbol(c,14,x+w-18,line,14,step,0xe76c,if s.hovered == 1000+k { PAPER } else { MUTED })
+    }
+}
+
+priv fn work_bar(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, w: i32) needs { Win } {
+    let .Some(key) = s.explore.active else { return }
+    let label_back = if s.page == 2 { "All sessions" } else { "All projects" }
+    let title = if s.page == 2 { "${key.root.name}   ·   ${key.root.pid}" } else { key.project.clone() }
+    let room = w > 692
+    let split = x+if room { std.num.min(410i32,w*40/100) } else { w/2 }
+    let h = if c.h >= 600 { 86i32 } else { 47i32 }
+    card(c,x,SUBHEAD,w,h,9,PANEL,EDGE)
+    symbol(c,14,x+12,SUBHEAD+6,22,32,0xe72b,RED)
+    label(c,x+38,SUBHEAD+6,split-x-48,32,label_back,8,if s.hovered == 96 { PAPER } else { RED },0)
+    target(mut hits,96,x+7,SUBHEAD+4,split-x-10,36)
+    if h >= 80 { label(c,x+18,SUBHEAD+36,split-x-29,36,title,4,PAPER,0) }
+    if s.explore.position == 0 {
+        label(c,split,SUBHEAD,w-(split-x)-16,h,if s.query.text != "" { "No matches" } else { "No active tasks" },8,MUTED,2)
+        return
+    }
+    let g = s.explore.groups[s.explore.position-1]
+    let labels = ["Environment","TCP ports","CPU","Memory"]
+    let values = [key.root.origin.clone(),port_list(g.ports),"${num1(g.cpu)}%",mem(g.memory)]
+    let colors = [SOFT,MINT,RED,ICE]
+    let n = if room { 4i32 } else { 2i32 }
+    let col = (x+w-split)/n
+    for j in 0i32..n {
+        let left = split+j*col
+        let k = (j+4-n).to_u64()
+        divider(c,left,SUBHEAD+12,h-24,BORDER)
+        if h >= 80 { label(c,left+4,134,col-8,21,labels[k],2,MUTED,1) }
+        label(c,left+5,SUBHEAD+h-46,col-10,40,values[k],if room && k > 1 { 12u64 } else { 8u64 },colors[k],1)
+        if k == 1 && !g.ports.is_empty() { target(mut hits,97,left,SUBHEAD,col,h) }
+    }
+}
+
+priv fn explore_tabs(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, w: i32) needs { Win } {
+    let ports = s.page == 6
+    let tiny = w < 535
+    let names = if ports { ["All","Loopback","Wildcard","Specific IP"] }
+        else { ["All","Started","Exited","Left running"] }
+    let counts = [0u64;4]
+    if ports {
+        for it in s.items {
+            let r = s.sources[it.source].rows[it.index]
+            for a in r.listeners {
+                let t = if loopback(a.address) { 1u64 } else if wildcard(a.address) { 2u64 } else { 3u64 }
+                counts[t] += 1
+                counts[0] += 1
+            }
+        }
+    } else {
+        counts[0] = s.book.events.len()
+        counts[3] = s.book.detached.len()
+        for e in s.book.events { if e.kind <= 2 { counts[e.kind] += 1 } }
+    }
+    let start = x
+    for i in 0u64..4 {
+        let id = 210+i
+        let text = if tiny || s.query.scope != 0 || !s.query.text.is_empty() { names[i].clone() } else { "${names[i]}   ${counts[i]}" }
+        let width = measure(c,text,8)+if tiny { 20i32 } else { 29i32 }
+        let on = s.explore.tab == i
+        if on || s.hovered == id { tile(c,start,118,width,32,7,if on { 0x392629u32 } else { HOVER }) }
+        label(c,start,118,width,32,text,8,if on { RED } else { SOFT },1)
+        target(mut hits,id,start,118,width,32)
+        start += width+6
+    }
+    if w > 740 {
+        let note = if ports { "Local TCP listeners" } else { "Since Doppler opened" }
+        label(c,start+14,118,x+w-start-17,32,note,11,MUTED,2)
+    }
+}
+
+priv fn socket_list(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons,
+    x: i32, w: i32, top: i32, first: u64, end: u64) needs { Win, IconApi } {
+    let h = explore_step(s)
+    let compact = w < 650
+    let actions = x+w-75
+    let env = actions-if compact { 42i32 } else { std.num.max(118i32,w/7) }
+    let pid = env-if w < 563 { 0i32 } else { 82i32 }
+    let app = x+if compact { 83i32 } else { 102i32 }
+    let addr = pid-if compact { 0i32 } else { std.num.min(244i32,std.num.max(139i32,w/6)) }
+    let project = addr-if w < 815 { 0i32 } else { w/7 }
+    let owner = project-if w < 965 { 0i32 } else { w/8 }
+    let title = top-36
+    explore_sort(c,s,mut hits,0,x+5,title,app-x-5,"Port",false)
+    explore_sort(c,s,mut hits,1,app,title,owner-app,"Process",false)
+    label(c,owner+6,title,project-owner-12,34,"Agent",2,SOFT,0)
+    label(c,project+6,title,addr-project-12,34,"Project",2,SOFT,0)
+    explore_sort(c,s,mut hits,3,addr,title,pid-addr,"Bound address",false)
+    explore_sort(c,s,mut hits,2,pid,title,env-pid-11,"PID",true)
+    label(c,env+6,title,actions-env-6,34,if compact { "OS" } else { "Environment" },2,SOFT,0)
+    for k in first..end {
+        let v = s.explore.sockets[k]
+        let it = v.it
+        let src = s.sources[it.source]
+        let r = src.rows[it.index]
+        let ep = r.listeners[v.which]
+        let y = top+(k-first).to_i32()*h
+        explore_line(c,s,mut hits,k,x,y,w,h)
+        let color = if loopback(ep.address) { MINT } else if wildcard(ep.address) { AMBER } else { ICE }
+        dot(c,x+12,y+h/2-3,6,color)
+        label(c,x+25,y,app-x-25,h,":${ep.port}",7,color,0)
+        process_mark(c,r,it.source == 0,app+5,y+h/2-10,20,mut icons)
+        label(c,app+34,y,owner-app-42,h,r.name,8,PAPER,0)
+        if project > owner {
+            if v.owner < src.rows.len() {
+                let name = src.rows[v.owner].name
+                if s.hovered == SESSION_LINK+k { tile(c,owner,y+3,project-owner-5,h-6,5,HOVER) }
+                label(c,owner+6,y,project-owner-12,h,name,8,LILAC,0)
+                target(mut hits,SESSION_LINK+k,owner,y,project-owner-5,h)
+            } else { label(c,owner+6,y,project-owner-12,h,"—",6,MUTED,0) }
+        }
+        label(c,project+6,y,addr-project-12,h,if r.project.is_empty() { "—" } else { r.project },6,SOFT,0)
+        label(c,addr+6,y,pid-addr-12,h,ep.address,16,SOFT,0)
+        label(c,pid,y,env-pid-17,h,"${r.pid}",16,MUTED,2)
+        environment(c,env+6,y+h/2-12,actions-env-9,src.name,it.source == 0)
+        tool(c,s,mut hits,COPY_ENDPOINT+k,actions+4,y+h/2-15,30,0xe8c8,false)
+        if !local_url(ep).is_empty() {
+            tool(c,s,mut hits,OPEN_ENDPOINT+k,actions+37,y+h/2-15,30,0xe8a7,false)
+        }
+    }
+}
+
+priv fn event_name(e: Change) -> str {
+    if e.kind == STARTED { return "Started" }
+    if e.kind == STOPPED { return "Exited" }
+    if e.kind == LEFT { return "Left running" }
+    "Listening"
+}
+
+priv fn activity_list(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, w: i32, top: i32, first: u64, end: u64) needs { Win } {
+    let h = explore_step(s)
+    let app = x+if w < 610 { 102i32 } else { 137i32 }
+    let age = x+w-if w < 610 { 77i32 } else { 107i32 }
+    let env = age-if w < 610 { 43i32 } else { std.num.max(116i32,w/6) }
+    let ram = env-if w < 890 { 0i32 } else { 124i32 }
+    let info = ram-if w < 745 { 0i32 } else { w/5 }
+    let pid = info-if w < 535 { 0i32 } else { 81i32 }
+    let y = top-36
+    label(c,x+15,y,app-x-15,34,"Event",2,SOFT,0)
+    label(c,app+5,y,pid-app-10,34,"Process",2,SOFT,0)
+    label(c,pid,y,info-pid-16,34,"PID",2,SOFT,2)
+    label(c,info+5,y,ram-info-10,34,"Context",2,SOFT,0)
+    label(c,ram,y,env-ram-20,34,"Sampled RAM",2,SOFT,2)
+    label(c,env+5,y,age-env-6,34,if w < 610 { "OS" } else { "Environment" },2,SOFT,0)
+    label(c,age,y,x+w-age-12,34,"Age",2,SOFT,2)
+    for k in first..end {
+        let e = change_at(s,k)
+        let task = e.task
+        let key = task.key
+        let row = top+(k-first).to_i32()*h
+        let col = if e.kind == STARTED { MINT } else if e.kind == STOPPED { MUTED }
+            else if e.kind == LEFT { AMBER } else { ICE }
+        explore_line(c,s,mut hits,k,x,row,w,h)
+        if w >= 610 {
+            dot(c,x+15,row+h/2-3,6,col)
+            label(c,x+29,row,app-x-31,h,event_name(e),8,col,0)
+        } else { label(c,x+12,row,app-x-12,h,event_name(e),2,col,0) }
+        let context = if !e.parent.is_empty() { "After ${e.parent}" } else if task.port > 0 { "TCP  :${task.port}" }
+            else if !task.project.is_empty() { task.project.clone() } else { "—" }
+        label(c,app+5,row,pid-app-9,h,key.name,8,if e.kind == STOPPED { SOFT } else { PAPER },0)
+        label(c,pid,row,info-pid-16,h,"${key.pid}",16,MUTED,2)
+        label(c,info+5,row,ram-info-9,h,context,6,SOFT,0)
+        label(c,ram,row,env-ram-20,h,mem(task.memory),6,ICE,2)
+        environment(c,env+5,row+h/2-12,age-env-8,key.origin,!key.linux)
+        label(c,age,row,x+w-age-12,h,offset_time(s.book.latest,e.clock),11,MUTED,2)
+    }
+}
+
+priv fn explore_empty(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, top: i32, w: i32) needs { Win } {
+    let mid = top+(c.h-FOOT-top)/2
+    let filtered = !s.query.text.is_empty() || s.query.scope != 0
+    let invalid = s.page != 7 && !model.valid_search(s.query.text)
+    let label_top = if invalid { "Check the filter value" } else if filtered { "No matches" } else if s.page == 2 { "No coding agents detected" }
+        else if s.page == 5 { "No Git worktrees detected" } else if s.page == 6 { "No matching TCP listeners" }
+        else if s.explore.tab == 3 { "No tasks left running" } else { "Waiting for process changes" }
+    let detail = if filtered { "" } else if s.page == 5 { "Run a command inside a Git worktree in WSL." }
+        else if s.page == 2 { "Start Codex, Claude Code or OpenCode to see its process tree." }
+        else if s.page == 6 { "Only listeners with a known owner appear here." }
+        else if s.explore.tab == 3 { "Tasks appear when their parent exits while Doppler is watching." }
+        else { "New and exited processes appear after the next sample." }
+    glyph(c,x,mid-52,w,24,0xe721,MUTED)
+    label(c,x,mid-21,w,27,label_top,12,PAPER,1)
+    if filtered { button(c,mut hits,49,x+w/2-58,mid+16,116,"Clear filters",false,s.hovered) }
+    else { label(c,x,mid+9,w,24,detail,6,SOFT,1) }
+}
+
+priv fn explore_view(c: Canvas, s: Screen, mut hits: Vec<Hit>, mut icons: AppIcons) needs { Win, IconApi } {
+    let x = main_x(c.w)
+    let w = c.w-x-gap(c.w)
+    let top = explore_top(s,c.h)
+    let n = explore_count(s)
+    let count = explore_room(s,c.h)
+    let first = std.num.min(s.offset,offset_limit(n,count))
+    let end = std.num.min(n,first+count)
+    tile(c,x,top-36,w,34,7,PANEL)
+    if !work_page(s) { explore_tabs(c,s,mut hits,x,w) }
+    if s.page == 6 { socket_list(c,s,mut hits,mut icons,x,w,top,first,end) }
+    else if s.page == 7 { activity_list(c,s,mut hits,x,w,top,first,end) }
+    else { workload_list(c,s,mut hits,mut icons,x,w,top,first,end) }
+    if n == 0 { explore_empty(c,s,mut hits,x,top,w) }
+    scrollbar(c,s,mut hits,x+w+8,top,n,count)
+    let coverage = for src in s.sources { if !src.tcp_ok { break false } } else { true }
+    let note = if s.page == 2 { "Select a session to inspect its process tree." }
+        else if s.page == 5 { "WSL Git worktrees can share memory pages." }
+        else if s.page == 6 && !coverage { "TCP data unavailable in one or more environments." }
+        else if s.page == 6 { "Permissions can hide some listening processes." }
+        else if s.explore.tab == 3 { "Parent exited while this process was still running." }
+        else { "Sampling can miss short-lived processes." }
+    hairline(c,x,c.h-FOOT,w,EDGE)
+    if s.page == 6 && s.explore.port_key is .Some(key) {
+        let text = if s.explore.port_page == 5 { key.project.clone() } else { "${key.root.name}   #${key.root.pid}" }
+        label(c,x,c.h-FOOT,130,FOOT,"Show all ports   ×",2,if s.hovered == 227 { PAPER } else { RED },0)
+        target(mut hits,227,x,c.h-FOOT,130,FOOT)
+        label(c,x+132,c.h-FOOT,w-267,FOOT,text,2,SOFT,0)
+    } else { label(c,x,c.h-FOOT,w-132,FOOT,note,11,if !coverage && s.page == 6 { AMBER } else { MUTED },0) }
+    label(c,x+w-131,c.h-FOOT,131,FOOT,if n == 0 { "0 results" } else { "${first+1}–$end of $n" },11,MUTED,2)
+}

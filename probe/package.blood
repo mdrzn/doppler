@@ -1,5 +1,6 @@
 Package {
     name: "probe"
+    version: "0.3.0"
     entry: "probe.main"
     deps: [Dep { name: "model" }]
     caps: [.Fs, .Stdio, .Env, .Clock]

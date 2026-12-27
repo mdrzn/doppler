@@ -2,11 +2,12 @@
 namespace model
 
 @derive(Copy)
-priv enum Metric { Cpu, Memory, Io }
+priv enum Metric { Cpu, Memory, Io, Gpu, Vram }
 
 priv enum Filter {
     Pid { value: u64 },
     Parent { value: u64 },
+    Port { value: u64 },
     Windows { required: bool },
     Project { name: str },
     Limit { metric: Metric, above: bool, inclusive: bool, value: f64 },
@@ -35,7 +36,7 @@ priv fn threshold(metric: Metric, tail: str) -> Filter {
     let end = tail.skip_bytes(start, |b: u8| -> bool { std.text.is_ascii_digit(b) || b == '.' })
     let n = std.num.parse_f64(tail[start..end]) ?? return .Invalid
     let suffix = tail[end..tail.len()]
-    let scale = if metric is .Cpu {
+    let scale = if metric is .Cpu || metric is .Gpu {
         if suffix != "" && suffix != "%" { return .Invalid }
         1.0
     } else {
@@ -51,13 +52,21 @@ priv fn threshold(metric: Metric, tail: str) -> Filter {
     .Limit { metric, above, inclusive, value }
 }
 
+priv fn valid_port(port: u64) -> bool { port > 0 && port <= 65535 }
+
 priv fn parse_filter(word: str) -> Filter {
-    if word.starts_with("pid:") || word.starts_with("ppid:") {
-        let parent = word.starts_with("ppid:")
-        let start = if parent { 5u64 } else { 4u64 }
+    if word.starts_with("has:") {
+        // Zero cannot be a listening port and stands for any valid listener.
+        return if word == "has:port" { .Port { value: 0 } } else { .Invalid }
+    }
+    if word.starts_with("pid:") || word.starts_with("ppid:") || word.starts_with("port:") {
+        let start = if word.starts_with("pid:") { 4u64 } else { 5u64 }
         if word.skip_bytes(start, std.text.is_ascii_digit) != word.len() { return .Invalid }
         let value = std.num.parse_u64(word[start..word.len()]) ?? return .Invalid
-        return if parent { .Parent { value } } else { .Pid { value } }
+        if word.starts_with("port:") {
+            return if valid_port(value) { .Port { value } } else { .Invalid }
+        }
+        return if word.starts_with("ppid:") { .Parent { value } } else { .Pid { value } }
     }
     if word.starts_with("project:") {
         if word.len() == 8 { return .Invalid }
@@ -70,6 +79,8 @@ priv fn parse_filter(word: str) -> Filter {
     if word.starts_with("cpu>") || word.starts_with("cpu<") { return threshold(.Cpu, word[3..word.len()]) }
     if word.starts_with("mem>") || word.starts_with("mem<") { return threshold(.Memory, word[3..word.len()]) }
     if word.starts_with("io>") || word.starts_with("io<") { return threshold(.Io, word[2..word.len()]) }
+    if word.starts_with("gpu>") || word.starts_with("gpu<") { return threshold(.Gpu, word[3..word.len()]) }
+    if word.starts_with("vram>") || word.starts_with("vram<") { return threshold(.Vram, word[4..word.len()]) }
     .Plain
 }
 
@@ -119,6 +130,7 @@ priv fn accepts(term: Filter, row: Row, windows: bool) -> bool {
     match term {
         .Pid { value } => row.pid == value,
         .Parent { value } => row.ppid == value,
+        .Port { value } => row.listeners.any { s => valid_port(s.port) && (value == 0 || s.port == value) },
         .Windows { required } => windows == required,
         .Project { name } => contains_phrase(row.project, name),
         .Limit { metric, above, inclusive, value } => {
@@ -126,6 +138,8 @@ priv fn accepts(term: Filter, row: Row, windows: bool) -> bool {
                 .Cpu => if row.state == "Restricted" { -1.0 } else { row.cpu },
                 .Memory => if row.memory == 0 { -1.0 } else { row.memory.to_f64() },
                 .Io => io_total(row),
+                .Gpu => row.gpu,
+                .Vram => row.vram.to_f64(),
             }
             if sample < 0.0 || !sample.is_finite() { return false }
             if sample == value { inclusive } else if above { sample > value } else { sample < value }

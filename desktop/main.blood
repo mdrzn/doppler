@@ -1,24 +1,21 @@
 // SPDX-License-Identifier: MIT
 namespace desktop
 
-@derive(std.Json)
-priv struct Snapshot {
-    priv sources: Vec<model.Source>
-    priv performance: model.Perf
-}
-
-priv fn output() -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Win, host.Win, host.Pdh } {
+priv fn output(opts: Options) -> u8 needs { std.sys.Process, std.sys.Env, std.sys.Stdio, Win, host.Win, host.Pdh } {
     let win = host.WinSampler {}
     let pdh = host.Counters.new()
     defer host.release_perf(mut pdh)
     let _ = host.perf(mut pdh)
     let _ = host.windows(mut win)
     let now = Win.clock()
-    let linux = host.wsl_sources(host.wsl_executable())
+    let linux: Vec<model.Source> = if opts.windows { [] } else { host.wsl_sources(host.wsl_executable()) }
     if Win.clock() - now < 150 { Win.sleep_ms(150) }
-    let sources: Vec<model.Source> = [host.windows(mut win)]
+    let performance = host.perf(mut pdh)
+    let windows = host.windows(mut win)
+    host.attach_gpu(pdh,mut windows)
+    let sources: Vec<model.Source> = [move windows]
     for guest in move linux { sources.push(move guest) }
-    let data = std.json.encode(Snapshot { sources, performance: host.perf(mut pdh) })
+    let data = std.json.encode(snapshot(move sources,performance,opts.query))
     let .Ok(_) = try std.sys.Stdio.write_out("$data\n") else { return 1 }
     0
 }
@@ -50,7 +47,7 @@ priv fn monitor(hwnd: u64, jobs: std.sync.Sink<Job>, updates: std.sync.Channel<U
     }
 }
 
-priv fn gui(hwnd: u64) -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Fs, Win, FrameApi, IconApi, ClipboardApi, host.Win, host.Pdh } {
+priv fn gui(hwnd: u64) -> u8 needs { host.Restart, std.sys.Process, std.sys.Threads, std.sys.Env, std.sys.Fs, Win, FrameApi, IconApi, ClipboardApi, host.Win, host.Pdh } {
     let queue = std.sync.Channel.new<Job>(8)
     let jobs = queue.sink()
     defer std.sync.Sink.release(move jobs)
@@ -77,15 +74,16 @@ priv fn gui(hwnd: u64) -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.E
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, Win, FrameApi, IconApi, ClipboardApi, host.Win, host.Pdh } {
+    provide { host.Restart, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, Win, FrameApi, IconApi, ClipboardApi, host.Win, host.Pdh } {
         let args = std.os.args()
         if args.len() > 0 {
-            if args.len() == 1 && args[0] == "--json" { return output() }
+            if args.len() == 2 && args[0] == "--file-users" { return report_users(args[1]) }
+            if report_options(args) is .Some(opts) { return output(opts) }
             if args.len() == 1 && args[0] == "--version" {
-                let .Ok(_) = try std.sys.Stdio.write_out("Doppler 0.2.0\n") else { return 1 }
+                let .Ok(_) = try std.sys.Stdio.write_out("Doppler 0.3.0\n") else { return 1 }
                 return 0
             }
-            let .Ok(_) = try std.sys.Stdio.write_out("Usage: Doppler.exe [--json | --help | --version]\n") else { return 1 }
+            let .Ok(_) = try std.sys.Stdio.write_out("Usage: Doppler.exe [--help | --version | --file-users <path> | --json [--windows-only] [--query <filter>]]\n") else { return 1 }
             if args.len() == 1 && args[0] == "--help" { return 0 }
             return 1
         }

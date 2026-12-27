@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+test "Windows decodes local TCP endpoints, ignoring unrelated states, invalid ports and duplicates" {
+    let owners: Map<u64, Vec<model.Listener>> = Map.new()
+    let table: Vec<u32> = [
+        6,
+        2, 0x0100007f, 0xabcd901f, 0, 0, 11,
+        2, 0x0100007f, 0x901f, 0, 0, 11,
+        5, 0x0100007f, 0x5000, 0, 0, 12,
+        2, 0, 0, 0, 0, 13,
+        2, 0, 0x5000, 0, 0, 0,
+        2, 0, 0xffff, 0, 0, 14
+    ]
+    assert decode_listeners(mut owners, table, table.len() * 4, false)
+    assert owners.len() == 2
+    let a = owners.remove(11) ?? []
+    assert a.len() == 1 && a[0].address == "127.0.0.1" && a[0].port == 8080 && !a[0].v6
+    let b = owners.remove(14) ?? []
+    assert b.len() == 1 && b[0].address == "0.0.0.0" && b[0].port == 65535
+}
+
+test "Windows preserves IPv6 scope IDs and keeps IPv4 and IPv6 bindings distinct" {
+    let owners: Map<u64, Vec<model.Listener>> = Map.new()
+    let ipv4: Vec<u32> = [1, 2, 0, 0x5000, 0, 0, 42]
+    let ipv6: Vec<u32> = [
+        3,
+        0, 0, 0, 0, 0, 0x5000, 0, 0, 0, 0, 0, 0, 2, 42,
+        0, 0, 0, 0x01000000, 0, 0x5000, 0, 0, 0, 0, 0, 0, 2, 42,
+        0x80fe, 0, 0, 0x01000000, 0x07000000, 0xbb01, 0, 0, 0, 0, 0, 0, 2, 42
+    ]
+    assert decode_listeners(mut owners, ipv4, ipv4.len() * 4, false)
+    assert decode_listeners(mut owners, ipv6, ipv6.len() * 4, true)
+    let list = owners.remove(42) ?? []
+    assert list.len() == 4
+    assert list[1].address == "::" && list[1].v6 && list[1].port == 80
+    assert list[2].address == "::1" && list[2].v6
+    assert list[3].address == "fe80::1%7" && list[3].port == 443
+}
+
+test "Windows rejects inconsistent table lengths and bounds listeners per PID" {
+    let owners: Map<u64, Vec<model.Listener>> = Map.new()
+    let table: Vec<u32> = [1, 2, 0, 0x5000, 0, 0, 42]
+    assert !decode_listeners(mut owners, table, 0, false)
+    assert !decode_listeners(mut owners, table, 27, false)
+    assert !decode_listeners(mut owners, table, 29, false)
+    assert !decode_listeners(mut owners, table, 28, true)
+    table[0] = std.u32.MAX
+    assert !decode_listeners(mut owners, table, 28, false)
+    assert owners.is_empty()
+    table[0] = 1
+    for port in 1u64..TCP_PER_PID + 1 {
+        table[3] = port.to_u32()
+        assert decode_listeners(mut owners, table, 28, false)
+    }
+    table[3] = 0xffff
+    assert decode_listeners(mut owners, table, 28, false)
+    assert (owners.remove(42) ?? []).len() == TCP_PER_PID
+}
+
+test "Windows matches only processes alive before listener collection and orders by port" {
+    let owners: Map<u64, Vec<model.Listener>> = Map.new()
+    owners.insert(7, [
+        model.Listener { address: "127.0.0.1", port: 8080 },
+        model.Listener { address: "127.0.0.1", port: 80 }
+    ])
+    let row = model.Row { name: "test", pid: 7 }
+    assert owned_listeners(mut owners, row, 100).is_empty()
+    row.stamp = 101
+    assert owned_listeners(mut owners, row, 100).is_empty()
+    row.stamp = 100
+    assert owned_listeners(mut owners, row, 100).is_empty()
+    row.stamp = 99
+    let list = owned_listeners(mut owners, row, 100)
+    assert list.len() == 2 && list[0].port == 80 && list[1].port == 8080
+    assert owned_listeners(mut owners, row, 100).is_empty()
+}
+
+@target(os: "windows")
+test "A disposable loopback listener belongs to this process only while open" {
+    provide { Win, std.sys.Net.Live } {
+        let own = Win.pid().to_u64()
+        let sampler = WinSampler {}
+        for v6 in [false, true] {
+            let addr = if v6 { std.sys.SocketAddr.localhost_v6(0) } else { std.sys.SocketAddr.localhost(0) }
+            let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1 })?
+            let port = try { std.sys.Net.local_port(listener)?.to_u64() } catch { std.sys.IoError { .. } => 0u64 }
+            let open = windows(mut sampler)
+            // Force ERROR_INSUFFICIENT_BUFFER and the retry with a real listener.
+            let small = Vec.filled<u32>(1, 0)
+            let owners: Map<u64, Vec<model.Listener>> = Map.new()
+            let ok = read_listeners(mut owners, mut small, v6)
+            std.sys.Net.close(move listener)?
+            assert port != 0 && open.tcp_ok && open.error.is_empty()
+            assert ok && small.len() > 1 && owners.contains(own)
+            let host = if v6 { "::1" } else { "127.0.0.1" }
+            let found = false
+            for row in open.rows {
+                if row.stamp == 0 { assert row.listeners.is_empty() }
+                if row.pid == own {
+                    found = row.listeners.any { item => item.port == port && item.address == host && item.v6 == v6 }
+                }
+            }
+            assert found
+            let closed = windows(mut sampler)
+            assert closed.tcp_ok && closed.error.is_empty()
+            for row in closed.rows {
+                if row.pid == own {
+                    assert !(row.listeners.any { item => item.port == port && item.address == host && item.v6 == v6 })
+                }
+            }
+        }
+    }
+}

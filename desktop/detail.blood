@@ -55,7 +55,7 @@ priv fn search_box(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: 
     target(mut hits,10,x,y,w,35)
     let text = s.query.text
     if text == "" && !s.search {
-        label(c,start,y,w-45,35,if w < 205 { "Search" } else { "Search processes" },6,MUTED,0)
+        label(c,start,y,w-45,35,if w < 205 { "Search" } else if s.page == 6 { "Port or process" } else if s.page == 7 { "Search activity" } else if s.page == 5 { "Find project or task" } else { "Search processes" },6,MUTED,0)
         if w >= 220 {
             card(c,x+w-56,y+7,47,21,5,INPUT,BORDER)
             label(c,x+w-56,y+7,47,21,"Ctrl F",11,SOFT,1)
@@ -95,7 +95,7 @@ priv fn detail_kv(c: Canvas, s: Screen, mut hits: Vec<Hit>, x: i32, y: i32, w: i
     if id != 0 && s.hovered == id { tile(c,x-7,y,w+14,h,6,HOVER) }
     let extra = if id == 0 { 0i32 } else { 20i32 }
     label(c,x,y,76,h,name,6,MUTED,0)
-    let link = id == 34 || id == 76
+    let link = id == 34 || id == 76 || id == 99
     label(c,x+76,y,w-76-extra,h,value,8,if link { ICE } else { PAPER },2)
     if id != 0 {
         symbol(c,14,x+w-14,y,14,h,if link { 0xe8a7u16 } else { 0xe8c8u16 },if s.hovered == id { PAPER } else { MUTED })
@@ -156,7 +156,10 @@ priv fn inspector(c: Canvas, s: Screen, it: model.Item, mut hits: Vec<Hit>, mut 
     divider(c,a,top,panel,EDGE)
     hairline(c,a,top,c.w-a,EDGE)
     target(mut hits,0,a,top,c.w-a,panel)
-    label(c,x,top+8,w-75,32,"Process details",8,SOFT,0)
+    let back = c.h < 530 && s.trail is .Some(_)
+    if back { tool(c,s,mut hits,98,x-8,top+8,30,0xe72b,false) }
+    let shift = if back { 28i32 } else { 0i32 }
+    label(c,x+shift,top+8,w-75-shift,32,"Process details",8,SOFT,0)
     tool(c,s,mut hits,33,c.w-81,top+8,30,0xe718,pinned)
     tool(c,s,mut hits,32,c.w-45,top+8,30,0xe711,false)
     let y = top+54
@@ -187,13 +190,31 @@ priv fn inspector(c: Canvas, s: Screen, it: model.Item, mut hits: Vec<Hit>, mut 
         detail_kv(c,s,mut hits,x,cursor+step,w,step,"Parent",target_row.name,34)
     } else { detail_kv(c,s,mut hits,x,cursor+step,w,step,"Parent",if r.ppid == 0 { "—" } else { "${r.ppid}" },0) }
     cursor += step*2
+    if !r.listeners.is_empty() && cursor+step < c.h-69 {
+        let ports: Vec<u64> = []
+        for ep in r.listeners { if !ports.contains(ep.port) { ports.push(ep.port) } }
+        detail_kv(c,s,mut hits,x,cursor,w,step,"TCP ports",port_list(ports),99)
+        cursor += step
+    }
+    if r.project != "" && cursor+step < c.h-69 {
+        detail_kv(c,s,mut hits,x,cursor,w,step,"Project",r.project,37)
+        cursor += step
+    }
+    if (r.gpu >= 0.0 || r.vram >= 0) && cursor+step < c.h-69 {
+        let gpu = if r.gpu >= 0.0 { "${num1(r.gpu)}%" } else { "—" }
+        let vram = if r.vram < 0 { "—" } else if r.vram == 0 { "0 B" } else { mem(r.vram.to_u64()) }
+        detail_kv(c,s,mut hits,x,cursor,w,step,"GPU / VRAM","$gpu  ·  $vram",0)
+        cursor += step
+    }
     let children = child_count(s,it)
-    if children != 0 {
+    if children != 0 && cursor+step < c.h-69 {
         detail_kv(c,s,mut hits,x,cursor,w,step,"Children","$children",76)
         cursor += step
     }
-    detail_kv(c,s,mut hits,x,cursor,w,step,"Threads","${r.threads}",0)
-    cursor += step
+    if cursor+step < c.h-69 {
+        detail_kv(c,s,mut hits,x,cursor,w,step,"Threads","${r.threads}",0)
+        cursor += step
+    }
     if cursor+2*step < c.h-70 {
         let status = if r.state != "" { r.state } else { "Active" }
         detail_kv(c,s,mut hits,x,cursor,w,step,"Status",status,0)
@@ -217,9 +238,7 @@ priv fn inspector(c: Canvas, s: Screen, it: model.Item, mut hits: Vec<Hit>, mut 
         cursor += step
     }
     cursor += 7
-    if r.project != "" && cursor+step < c.h-68 {
-        detail_kv(c,s,mut hits,x,cursor,w,step,"Project",r.project,37)
-    } else if it.source == 0 && !blocked && cursor+53 < c.h-70 {
+    if it.source == 0 && !blocked && cursor+53 < c.h-70 {
         let slot = image_slot(mut icons,r)
         let path = icons.images[slot].path
         if path != "" {

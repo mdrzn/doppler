@@ -1,0 +1,71 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+// GetExtendedTcpTable returns a DWORD count followed by MIB_TCP[6]ROW_OWNER_PID.
+// Request only listeners. The remote fields in these rows are never read.
+priv const OWNER_PID_LISTENER: u32 = 3
+priv const TCP_LISTEN: u32 = 2
+priv const TABLE_TOO_SMALL: u32 = 122
+priv const TCP_MAX_ROWS: u64 = 16_384
+priv const TCP_PER_PID: u64 = 256
+
+priv fn local_ip(row: [u32], v6: bool) -> str {
+    if !v6 { return std.sys.Ipv4Addr.from_bits(row[1].swap_bytes()).text() }
+    let bytes: [u8; 16] = [0u8; 16]
+    for i in 0u64..4 { std.bytes.store_u32_le_slice(mut bytes, i * 4, row[i]) }
+    let ip = std.sys.Ipv6Addr.from_octets(bytes).text()
+    let scope = row[4].swap_bytes()
+    if scope == 0 { ip } else { "$ip%$scope" }
+}
+
+priv fn decode_listeners(mut owners: Map<u64, Vec<model.Listener>>, table: [u32], bytes: u64, v6: bool) -> bool {
+    if bytes < 4 || bytes > table.len() * 4 { return false }
+    let count = table[0].to_u64()
+    let stride = if v6 { 14u64 } else { 6u64 }
+    if count > TCP_MAX_ROWS || count > (bytes - 4) / (4 * stride) { return false }
+    for i in 0..count {
+        let start = 1 + i * stride
+        let row = table[start..start + stride]
+        let state = if v6 { row[12] } else { row[0] }
+        let pid = row[stride - 1].to_u64()
+        if state != TCP_LISTEN || pid == 0 { continue }
+        // Only the low 16 bits of the port DWORD contain the network-order port.
+        let raw = if v6 { row[5] } else { row[2] }
+        let port = (raw & 0xffff).to_u16().swap_bytes().to_u64()
+        if port == 0 { continue }
+        let list = owners.remove(pid) ?? []
+        if list.len() < TCP_PER_PID {
+            let address = local_ip(row, v6)
+            if !(list.any { item => item.port == port && item.address == address && item.v6 == v6 }) {
+                list.push(model.Listener { address, port, v6 })
+            }
+        }
+        owners.insert(pid, move list)
+    }
+    true
+}
+
+priv fn owned_listeners(mut owners: Map<u64, Vec<model.Listener>>, row: model.Row, cutoff: u64) -> Vec<model.Listener> {
+    // A listener table has a PID but no birth time. Do not assign sockets
+    // to unknown or potentially recycled process IDs.
+    if row.stamp == 0 || row.stamp >= cutoff { return [] }
+    let .Some(list) = owners.remove(row.pid) else { return [] }
+    list.sort_by({ a, b => if a.port != b.port { a.port.cmp(b.port) } else { a.address.cmp(b.address) } })
+    list
+}
+
+priv fn read_listeners(mut owners: Map<u64, Vec<model.Listener>>, mut table: Vec<u32>, v6: bool) -> bool needs { Win } {
+    let family = if v6 { 23u32 } else { 2u32 } // AF_INET6 or AF_INET
+    let limit = 1 + TCP_MAX_ROWS * (if v6 { 14u64 } else { 6u64 })
+    // An aligned buffer usually fits the first time. Allow bounded growth
+    // if new listeners appear between the size estimate and the next call.
+    for _ in 0u64..3 {
+        let bytes = (table.len() * 4).to_u32()
+        let status = Win.tcp(mut table, mut bytes, 0, family, OWNER_PID_LISTENER, 0)
+        if status == 0 { return decode_listeners(mut owners, table, bytes.to_u64(), v6) }
+        let needed = (bytes.to_u64() + 3) / 4
+        if status != TABLE_TOO_SMALL || needed <= table.len() || needed > limit { return false }
+        table = Vec.filled<u32>(std.num.min(limit, needed + 512), 0)
+    }
+    false
+}

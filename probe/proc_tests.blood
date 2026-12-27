@@ -141,3 +141,22 @@ test "bounded proc reads ignore oversized files and skip a process that exited" 
         assert scan(55, old)?.is_empty()
     }
 }
+
+test "Git worktree files and same-named repositories retain distinct cached identities" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/main/api/.git")?
+        std.sys.Fs.make_dir_all("/other/api/src")?
+        std.sys.write_text("/other/api/.git","gitdir: /main/api/.git/worktrees/api\n")?
+        let cache: Map<str, (str, u64)> = Map.new()
+        let (one, a) = project("/main/api",mut cache)
+        let (two, b) = project("/other/api/src",mut cache)
+        let (three, c) = project("/other/api",mut cache)
+        let (unknown, missing) = project("/other",mut cache)
+        assert one == "api" && two == "api" && three == "api"
+        assert a != 0 && b != 0 && a != b && b == c
+        assert unknown == "" && missing == 0
+        let fresh: Map<str, (str, u64)> = Map.new()
+        let (_, again) = project("/other/api/src",mut fresh)
+        assert again == b
+    }
+}

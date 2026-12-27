@@ -60,9 +60,12 @@ priv fn reset_poll(mut s: Screen) {
 }
 
 priv fn filter(mut s: Screen, scope: u64, origin: str) {
+    if s.explore.active is .Some(_) { all_work(mut s) }
     if s.group_back { reset_text(mut s) }
     s.group_focus = 0
     s.group_offset = 0
+    s.explore.port_key = .None
+    s.explore.focus = 0
     s.query.scope = scope
     s.query.origin = origin.clone()
     s.offset = 0
@@ -70,6 +73,7 @@ priv fn filter(mut s: Screen, scope: u64, origin: str) {
 }
 
 priv fn scroll_limit(s: Screen, h: i32) -> u64 {
+    if exploring(s) { return offset_limit(explore_count(s),explore_room(s,h)) }
     let n = if s.page == 3 { s.docker.items.len() } else if s.grouped { s.apps.len() } else { s.items.len() }
     let count = if s.page == 3 { docker_count(h) } else { capacity(s,h) }
     if n > count { n-count } else { 0u64 }
@@ -160,14 +164,53 @@ priv fn copy_detail(mut s: Screen, hwnd: u64, id: u64) needs { Win, ClipboardApi
     notify(mut s,if id == 35 { "Copied PID $text" } else if id == 36 { "Copied process name" } else { "Copied to clipboard" })
 }
 
-priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<Job>)
+priv fn activate(mut s: Screen, hwnd: u64, action: u64, h: i32, jobs: std.sync.Sink<Job>)
     needs { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.Env, std.sys.Fs } {
+    let id = action
+    if id == 294 { palette_open(mut s); return }
+    if s.menu == 11 && ((id >= 600 && id <= 699) || id == 298) {
+        let chosen = palette_action(s,if id == 298 { 0u64 } else { id })
+        if chosen == 0 { return }
+        id = chosen
+        s.menu = 0
+        s.keyboard = 0
+        if id == 15 || id == 28 || id == 29 { toggle_page(mut s,0) }
+        if id == 239 && (!is_list(s) || s.grouped) { toggle_page(mut s,0) }
+        if (id >= 85 && id <= 91) || (id >= 267 && id <= 270) {
+            if !searchable(s) || s.page == 7 { toggle_page(mut s,0) }
+            s.menu = 8
+        }
+        if id == 22 || id == 23 || id == 75 || (id >= 230 && id <= 232) {
+            if !is_list(s) || s.grouped { toggle_page(mut s,0) }
+            s.query.order = 0
+        }
+    }
     let popup = s.menu
     s.search = id == 10
     s.high = 0
     s.menu = 0
     s.tip = false
-    if id == 39 { return }
+    if id == 295 { choose_file(mut s,hwnd,jobs); return }
+    if popup == 12 {
+        if id == 296 || id == 297 { file_step(mut s,id == 297); s.menu = 12; return }
+        if id >= 700 && id < 706 && s.files.offset+id-700 < s.files.data.tasks.len() {
+            if file_match(s,s.files.data.tasks[s.files.offset+id-700]) is .Some(it) { jump(mut s,it,h) }
+        }
+        if !s.files.pending { s.files = FileLookup {} }
+    }
+    if id == 39 || id == 253 { return }
+    if id == 239 { s.menu = 10; return }
+    if id >= 240 && id <= 252 && popup == 10 {
+        column_action(mut s,id)
+        if !save_settings(s.prefs) { notify(mut s,"Unable to save settings to LocalAppData.") }
+        s.menu = 10
+        return
+    }
+    if id == 273 && s.page == 1 { peak_sample(mut s); return }
+    if popup == 9 {
+        if id == 274 || id == 275 { s.book.by_activity = id == 274; s.menu = 9; return }
+        if id >= 280 && id < 288 { trace_process(mut s,id-280,h); return }
+    }
     if id == 7 { let _ = Win.show(hwnd,6); return }
     if id == 8 { let _ = Win.show(hwnd,if frame_maximized(hwnd) { 9i32 } else { 3i32 }); return }
     if id == 9 { let _ = Win.post(hwnd,16,0,0); return }
@@ -177,6 +220,7 @@ priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<
         return
     }
     if id >= 1 && id <= 5 { toggle_page(mut s,id-1); return }
+    if id >= 93 && id <= 95 { toggle_page(mut s,id-88); return }
     if id == 6 { s.menu = 3; return }
     if id == 10 { focus_query(mut s); return }
     if id == 11 {
@@ -188,6 +232,7 @@ priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<
     if id == 18 { s.menu = 1; return }
     if id == 19 { s.menu = 8; return }
     if id >= 85 && id <= 91 && popup == 8 { apply_preset(mut s,id-85); return }
+    if id >= 267 && id <= 270 && popup == 8 { apply_preset(mut s,id-260); return }
     if id == 65 { s.menu = 7; return }
     if id >= 40 && id <= 48 {
         configure(mut s,hwnd,id)
@@ -211,7 +256,17 @@ priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<
         refresh(mut s)
         return
     }
-    if id >= GROUP { use_group(mut s,id-GROUP); return }
+    if id == 98 && s.trail is .Some(_) { back_to_source(mut s); return }
+    if id == 96 && s.explore.active is .Some(_) { all_work(mut s); return }
+    if id == 97 && s.explore.active is .Some(_) { group_ports(mut s); return }
+    if id == 228 && selected_row(s) is .Some(it) {
+        if model.agent_owner(s.sources[it.source],it.index) is .Some(index) {
+            show_agent(mut s,model.Item { source: it.source,index })
+        }
+        return
+    }
+    if id == 99 && selected_row(s) is .Some(it) { ports_of(mut s,it); return }
+    if id >= GROUP && !exploring(s) { use_group(mut s,id-GROUP); return }
     if id == 29 {
         if s.group_back {
             s.from_panel = false
@@ -226,19 +281,26 @@ priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<
         return
     }
     if id >= 12 && id <= 14 {
-        if !is_list(s) { toggle_page(mut s,0) }
+        if !searchable(s) { toggle_page(mut s,0) }
         let next = if s.query.scope == id-12 && s.query.origin == "" { 0u64 } else { id-12 }
         filter(mut s,next,"")
         return
     }
     if id >= 101 && id < 190 && id-100 < s.sources.len() {
-        if !is_list(s) { toggle_page(mut s,0) }
+        if !searchable(s) { toggle_page(mut s,0) }
         let name = s.sources[id-100].name.clone()
         if s.query.origin == name { filter(mut s,0,"") } else { filter(mut s,2,name) }
         return
     }
     if id >= 200 && id < 208 && id-200 < s.pinned.len() {
         if find_key(s,s.pinned[id-200]) is .Some(it) { jump(mut s,it,h) }
+        return
+    }
+    if exploring(s) {
+        if id == 16 || id == 49 {
+            reset_text(mut s)
+            if id == 49 { filter(mut s,0,"") } else { refresh(mut s) }
+        } else { explore_action(mut s,hwnd,id,h) }
         return
     }
     if s.page == 3 {
@@ -276,9 +338,9 @@ priv fn activate(mut s: Screen, hwnd: u64, id: u64, h: i32, jobs: std.sync.Sink<
         reset_text(mut s)
         if id == 49 { filter(mut s,0,"") } else { refresh(mut s) }
     }
-    if (id >= 20 && id <= 26) || id == 74 || id == 75 {
-        let order = if id == 74 { 7u64 } else if id == 75 { 8u64 } else { id-20 }
-        s.query.reverse = if s.query.order == order { !s.query.reverse } else { order == 2 || order == 3 || order == 5 || order == 8 }
+    if (id >= 20 && id <= 26) || id == 74 || id == 75 || (id >= 230 && id <= 232) {
+        let order = if id >= 230 { id-221 } else if id == 74 { 7u64 } else if id == 75 { 8u64 } else { id-20 }
+        s.query.reverse = if s.query.order == order { !s.query.reverse } else { order == 2 || order == 3 || order == 5 || (order >= 8 && order <= 10) }
         s.query.order = order
         s.offset = 0
         refresh(mut s)

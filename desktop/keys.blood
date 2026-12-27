@@ -2,7 +2,7 @@
 namespace desktop
 
 priv fn focus_query(mut s: Screen) {
-    if !is_list(s) { toggle_page(mut s,0) }
+    if !searchable(s) { toggle_page(mut s,0) }
     s.anchor = 0
     s.edit_at = s.query.text.len()
     s.search = true
@@ -45,6 +45,7 @@ priv fn replace_text(mut s: Screen, add: str) {
     let tail = s.query.text[b..s.query.text.len()]
     let next = "$head${add[0..count]}$tail"
     leave_group(mut s)
+    s.explore.focus = 0
     s.query.text = move next
     s.edit_at = a+count
     s.anchor = s.edit_at
@@ -108,7 +109,10 @@ priv fn edit_key(mut s: Screen, hwnd: u64, key: u64, ctrl: bool) -> bool needs {
 priv fn key_down(mut s: Screen, hwnd: u64, key: u64, h: i32) -> bool needs { Win, ClipboardApi, IconApi } {
     let ctrl = Win.check_key(17) < 0
     if s.menu != 0 {
-        if key == 27 || key == 112 { s.menu = 0 }
+        if key == 27 || key == 112 {
+            if s.menu == 12 && !s.files.pending { s.files = FileLookup {} }
+            s.menu = 0
+        }
         else if s.menu == 5 {
             if key == 38 || key == 33 { scroll_logs(mut s,-3,h) }
             if key == 40 || key == 34 { scroll_logs(mut s,3,h) }
@@ -117,18 +121,21 @@ priv fn key_down(mut s: Screen, hwnd: u64, key: u64, h: i32) -> bool needs { Win
         return true
     }
     if ctrl && (key == 70 || key == 75) { focus_query(mut s); return true }
-    if ctrl && key == 76 && is_list(s) { s.search = false; s.menu = 8; s.keyboard = 85; return true }
-    if ctrl && key >= 49 && key <= 53 { toggle_page(mut s,key-49); return true }
+    if ctrl && key == 76 && searchable(s) && s.page != 7 { s.search = false; s.menu = 8; s.keyboard = 85; return true }
+    if ctrl && key >= 49 && key <= 56 { toggle_page(mut s,key-49); return true }
     if key == 112 { s.menu = 3; return true }
     if key == 116 { reset_poll(mut s); return true }
     if key == 27 {
+        if !s.search && s.trail is .Some(_) { back_to_source(mut s); return true }
         if !s.search && s.picked is .Some(_) { s.picked = .None; return true }
+        if s.explore.active is .Some(_) && !s.search && s.query.text == "" { all_work(mut s); return true }
         if s.group_back && !s.search { back_to_groups(mut s); return true }
         if s.search || s.query.text != "" {
             s.search = false
             reset_text(mut s)
             refresh(mut s)
-        } else if s.query.scope != 0 { filter(mut s,0,"") }
+        } else if s.explore.port_key is .Some(_) { clear_port_scope(mut s) }
+        else if s.query.scope != 0 { filter(mut s,0,"") }
         else { s.container_id = "" }
         return true
     }
@@ -137,9 +144,23 @@ priv fn key_down(mut s: Screen, hwnd: u64, key: u64, h: i32) -> bool needs { Win
         if s.paused { reset_poll(mut s) } else { s.paused = true }
         return true
     }
+    if s.page == 1 && key == 13 { peak_sample(mut s); return true }
     if s.page == 1 && (key == 37 || key == 38 || key == 39 || key == 40) {
         s.overview = (s.overview+if key == 37 || key == 38 { 5u64 } else { 1u64 })%6
         return true
+    }
+    if exploring(s) {
+        let k = if s.explore.focus > 0 { s.explore.focus-1 } else { s.offset }
+        if key == 13 { choose_explore(mut s,k,h); return true }
+        if ctrl && key == 67 && s.page == 6 { socket_action(mut s,hwnd,k,false); return true }
+        if !work_page(s) && (key == 37 || key == 39) && !s.search {
+            s.explore.tab = (s.explore.tab+if key == 37 { 3u64 } else { 1u64 })%4
+            s.explore.focus = 0
+            s.offset = 0
+            refresh(mut s)
+            return true
+        }
+        return explore_nav(mut s,key,h)
     }
     if !is_list(s) { return false }
     if s.grouped { return group_key(mut s,key,h) }

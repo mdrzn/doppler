@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: MIT
+namespace probe
+
+test "proc TCP addresses decode each host-order word and preserve the port" {
+    let .Some(v4) = tcp_endpoint("0100007F:1F90", false) else { assert false; return }
+    assert !v4.v6 && v4.address == "127.0.0.1" && v4.port == 8080
+    assert tcp_endpoint("0100a8c0:ffff",false) is .Some(lan) && lan.address == "192.168.0.1" && lan.port == 65535
+    assert tcp_endpoint("00000000:0001",false) is .Some(all) && all.address == "0.0.0.0"
+    let .Some(v6) = tcp_endpoint("00000000000000000000000001000000:01BB",true) else { assert false; return }
+    assert v6.v6 && v6.address == "::1" && v6.port == 443
+    assert tcp_endpoint("00000000000000000000000000000000:0050",true) is .Some(any) && any.address == "::"
+    assert tcp_endpoint("B80D0120010000000000000001000000:01BB",true) is .Some(ip) && ip.address == "2001:db8:0:1::1"
+}
+
+test "malformed addresses and non-socket links cannot become listeners" {
+    for s in ["", "0100007F:0000", "0100007F:0ff", "0100007F:00001", "0100007F:+0FF",
+              "0100007F/FFFF", "0100007Z:01BB", "00000000000000000000000001000000:01BB"] {
+        assert tcp_endpoint(s,false) is .None
+    }
+    assert tcp_endpoint("0100007F:1F90",true) is .None
+    assert socket_inode("socket:[12345]") is .Some(12345)
+    assert socket_inode("socket:[18446744073709551615]") is .Some(18446744073709551615)
+    for link in ["", "pipe:[123]", "socket:[0]", "socket:[+33]", "socket:[-1]", "socket:[111",
+                 "socket:[]", "socket:[88].", "socket:[18446744073709551616]"] {
+        assert socket_inode(link) is .None
+    }
+}
+
+priv const TCP_HEADER: str = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+test "only LISTEN rows with an inode survive, unavailable tables are distinct from empty tables" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/net")?
+        let missing = tcp_index()
+        assert !missing.ok && missing.sockets.is_empty()
+        std.sys.write_text("/proc/net/tcp", TCP_HEADER)?
+        let ipv4_only = tcp_index()
+        assert ipv4_only.ok && ipv4_only.sockets.is_empty()
+        std.sys.write_text("/proc/net/tcp6", TCP_HEADER)?
+        let empty = tcp_index()
+        assert empty.ok && empty.sockets.is_empty()
+        let table = TCP_HEADER.clone()
+        table.push("  0: 0100007F:0001 00000000:0000 0A 0:0 00:0 0 1000 0 0\n")
+        table.push("  1: 0100007F:0001 00000000:0000 0A 0:0\n")
+        table.push("  2: 0100007F:1F90 00000000:0000 0A 0:0 00:0 0 1000 0 42 1\n")
+        table.push("  3: 0100007F:01BB 0100007F:0007 01 0:0 00:0 0 1000 0 43 1\n")
+        std.sys.write_text("/proc/net/tcp",table)?
+        let v6 = "0: 00000000000000000000000001000000:0050 00000000000000000000000000000000:0000 0A 0:0 00:0 0 1000 0 44\n"
+        std.sys.write_text("/proc/net/tcp6","$TCP_HEADER$v6")?
+        let tcp = tcp_index()
+        assert tcp.ok && tcp.sockets.len() == 2
+        assert tcp.sockets.lookup(42) is .Some(v) && v.port == 8080 && v.address == "127.0.0.1"
+        assert tcp.sockets.lookup(44) is .Some(w) && w.port == 80 && w.address == "::1"
+    }
+}
+
+test "TCP table chunk boundaries preserve records and reject an oversized row" {
+    provide { std.sys.MemFs } {
+        let table = TCP_HEADER.clone()
+        for i in 1u64..=200 {
+            table.push("$i: 0100007F:01BB 00000000:0000 0A 0:0 00:0 0 1000 0 $i 1\n")
+        }
+        assert table.len() > TCP_CHUNK
+        std.sys.write_text("/tcp",table)?
+        let sockets: Map<u64, model.Listener> = Map.new()
+        assert tcp_table("/tcp",false,mut sockets)
+        assert sockets.len() == 200
+        let huge = "x".repeat(1025)
+        std.sys.write_text("/tcp","$TCP_HEADER$huge\n")?
+        assert !tcp_table("/tcp",false,mut sockets)
+    }
+}
+
+test "duplicate descriptors collapse per endpoint, while different bindings remain distinct" {
+    let out: Vec<model.Listener> = []
+    let local = model.Listener { address: "127.0.0.1", port: 8080 }
+    add_endpoint(mut out,local)
+    add_endpoint(mut out,local)
+    add_endpoint(mut out,model.Listener { address: "0.0.0.0", port: 8080 })
+    add_endpoint(mut out,model.Listener { address: "::1", port: 8080, v6: true })
+    add_endpoint(mut out,model.Listener { address: "127.0.0.1", port: 8081 })
+    assert out.len() == 4
+}
+
+test "post-walk PID validation rejects reuse and vanished processes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proc/921")?
+        let line = "921 (build) S 11 1 1 0 -1 0 0 0 0 0 17 9 44 55 20 0 6 0 81001 10000 70 0"
+        std.sys.write_text("/proc/921/stat",line)?
+        assert same_process(921,81001)
+        assert !same_process(921,81002)
+        assert !same_process(921,0)
+        std.sys.Fs.remove("/proc/921/stat")?
+        assert !same_process(921,81001)
+    }
+}

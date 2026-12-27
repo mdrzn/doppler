@@ -64,6 +64,9 @@ priv fn frame_zone(x: i32, y: i32, b: Box, scale: i32, zoomed: bool) -> Option<u
     let width = (b.r*96+scale-1)/scale
     let col = x*96/scale
     if y*96/scale < BAR {
+        if width >= 950 && col >= width/2-127 && col < width/2+127 && y*96/scale >= 8 && y*96/scale < 42 {
+            return .Some(1)
+        }
         if col < width-308 { return .Some(2) } // HTCAPTION
         // Windows 11 discovers the Snap layouts target via HTMAXBUTTON.
         if col >= width-92 && col < width-46 { return .Some(9) }
@@ -100,6 +103,8 @@ priv fn frame_proc(hwnd: u64, kind: u32, wp: u64, lp: u64) -> Option<u64> needs 
 
 test "frame follows the canvas scale and keeps the header controls clickable" {
     let b = Box { r: 1500, b: 900 }
+    assert frame_zone(750,33,b,144,false) is .Some(1)
+    assert frame_zone(435,33,b,144,false) is .Some(2)
     assert frame_zone(1037,74,b,144,false) is .Some(2)
     assert frame_zone(1038,74,b,144,false) is .Some(1)
     assert frame_zone(30,75,b,144,false) is .Some(1)

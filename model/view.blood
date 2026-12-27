@@ -23,20 +23,46 @@ pub struct Query {
 
 pub fn agent_name(s: str) -> bool {
     let n = std.text.ascii_lower_str(s)
-    for a in ["codex", "claude", "opencode", "aider", "gemini", "copilot", "cursor-agent", "goose"] {
-        if n == a || n == "$a.exe" { return true }
+    let end = if n.ends_with(".exe") { n.len() - 4 } else { n.len() }
+    match n[0..end] {
+        "codex" | "claude" | "opencode" | "aider" | "gemini" | "copilot" | "cursor-agent" | "goose" => true,
+        _ => false,
     }
-    false
+}
+
+// Missing counters stay below measured zero in both sort directions.
+priv fn compare_rate(a: f64, b: f64, reverse: bool) -> std.Ordering {
+    let known_a = a >= 0.0 && a.is_finite()
+    let known_b = b >= 0.0 && b.is_finite()
+    if known_a != known_b { return if known_a { .Less } else { .Greater } }
+    if !known_a || a == b { return .Equal }
+    if (a > b) == reverse { .Less } else { .Greater }
+}
+
+priv fn compare_quantity(a: i64, b: i64, reverse: bool) -> std.Ordering {
+    if a < 0 && b < 0 { return .Equal }
+    if a < 0 { return .Greater }
+    if b < 0 { return .Less }
+    if reverse { b.cmp(a) } else { a.cmp(b) }
+}
+
+/// The first port shown in the process table, or -1 without a listener.
+pub fn first_port(row: Row) -> i64 {
+    let first = -1i64
+    for socket in row.listeners {
+        if valid_port(socket.port) && (first < 0 || socket.port.to_i64() < first) {
+            first = socket.port.to_i64()
+        }
+    }
+    first
 }
 
 priv fn cmp_rows(a: Row, b: Row, sa: str, sb: str, order: u64) -> std.Ordering {
     if order == 0 { return a.name.cmp(b.name) }
     if order == 1 { return sa.cmp(sb) }
-    if order == 2 || order == 8 {
-        let left = if order == 2 { a.cpu } else { io_total(a) }
-        let right = if order == 2 { b.cpu } else { io_total(b) }
-        if left < right { return .Less }
-        if left > right { return .Greater }
+    if order == 2 {
+        if a.cpu < b.cpu { return .Less }
+        if a.cpu > b.cpu { return .Greater }
         return .Equal
     }
     if order == 3 { return a.memory.cmp(b.memory) }
@@ -92,26 +118,10 @@ pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
         if !q.origin.is_empty() && source.name != q.origin { continue }
         let source_match = search.phrase.is_empty() || contains_phrase(source.name, search.phrase)
         let exact_name = if q.exact { group_name(q.text, i == 0) } else { "" }
-        let included = Set.new<u64>()
-        if q.agents {
-            let kids = Map.new<u64, Vec<u64>>()
-            let pending: Vec<u64> = []
-            let births = Map.new<u64,u64>()
-            for row in source.rows { births.insert(row.pid,row.stamp) }
-            for row in source.rows {
-                if agent_name(row.name) { pending.push(row.pid) }
-                if row.ppid == row.pid { continue }
-                if row.stamp != 0 && births.lookup(row.ppid) is .Some(parent) && parent > row.stamp { continue }
-                kids.push_entry<u64, u64>(row.ppid, row.pid)
-            }
-            while (try pending.pop()) is .Ok(pid) {
-                if !included.insert(pid) { continue }
-                if kids.get_view(pid) is .Some(child) { for id in child { pending.push(id) } }
-            }
-        }
+        let owners: Vec<Lineage> = if q.agents { lineages(source, .None) } else { [] }
         for j in 0..source.rows.len() {
             let row = source.rows[j]
-            if q.agents && !included.contains(row.pid) { continue }
+            if q.agents && owners[j].agent == source.rows.len() { continue }
             let include = if q.exact { group_name(row.name,i == 0) == exact_name }
                 else { matches(row,search,i == 0,source_match) }
             if include { items.push(Item { source: i, index: j }) }
@@ -122,11 +132,16 @@ pub fn visible(sources: Vec<Source>, q: Query) -> Vec<Item> {
         let bb = sources[b.source]
         let ra = aa.rows[a.index]
         let rb = bb.rows[b.index]
-        let order = cmp_rows(ra, rb, aa.name, bb.name, q.order)
+        let order = match q.order {
+            8 => compare_rate(io_total(ra), io_total(rb), q.reverse),
+            9 => compare_rate(ra.gpu, rb.gpu, q.reverse),
+            10 => compare_quantity(ra.vram, rb.vram, q.reverse),
+            11 => compare_quantity(first_port(ra), first_port(rb), q.reverse),
+            _ => if q.reverse { cmp_rows(rb, ra, bb.name, aa.name, q.order) }
+                 else { cmp_rows(ra, rb, aa.name, bb.name, q.order) },
+        }
         if order is .Equal {
             if a.source != b.source { a.source.cmp(b.source) } else { ra.pid.cmp(rb.pid) }
-        } else if q.reverse {
-            if order is .Less { .Greater } else { .Less }
         } else { order }
     })
     if q.tree && q.text.trim_view().is_empty() { return build_tree(sources, items) }

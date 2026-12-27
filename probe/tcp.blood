@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: MIT
+namespace probe
+
+// All limits are per snapshot. Bound the work even for processes with
+// millions of descriptors, particularly when a WSL sample shares the VM.
+priv const TCP_TABLE_BYTES: u64 = 512 * 1024
+priv const TCP_CHUNK: u64 = 8192
+priv const TCP_FDS_PER_PID: u64 = 4096
+priv const TCP_PORTS_PER_PID: u64 = 256
+
+priv struct TcpIndex {
+    priv ok: bool = false
+    priv sockets: Map<u64, model.Listener> = Map.new()
+    priv buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv pids: u64 = 8192
+    priv fds: u64 = 65536
+    priv ports: u64 = 16384
+}
+
+// Linux prints each 32-bit word of an address in host byte order.
+// The x86-64 and arm64 targets supported by the probe are little endian.
+priv fn tcp_endpoint(raw: str, v6: bool) -> Option<model.Listener> {
+    let n = if v6 { 32u64 } else { 8u64 }
+    if raw.len() != n+5 || raw.byte(n) != ':' { return .None }
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if i != n && !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+            return .None
+        }
+    }
+    let port = std.num.parse_u64_radix(raw[n+1..raw.len()],16) ?? return .None
+    if port == 0 { return .None }
+    let bytes: [u8;16] = [0u8;16]
+    for i in 0..n/8 {
+        let word = std.num.parse_u64_radix(raw[i*8..i*8+8],16) ?? return .None
+        std.bytes.store_u32_le_slice(mut bytes, i*4, word.to_u32())
+    }
+    let address = if v6 { std.sys.Ipv6Addr.from_octets(bytes).text() }
+        else { std.sys.Ipv4Addr.from_octets([bytes[0],bytes[1],bytes[2],bytes[3]]).text() }
+    .Some(model.Listener { port, address, v6 })
+}
+
+priv fn inode_number(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 20 || raw.byte(0) == '+' { return .None }
+    let ino = std.num.parse_u64(raw) ?? return .None
+    if ino == 0 { .None } else { .Some(ino) }
+}
+
+// The kernel lists all listening sockets first. Stop at the first other
+// state and never retain the remote column. Ignore malformed rows.
+priv fn tcp_row(line: str, v6: bool, mut sockets: Map<u64, model.Listener>) -> bool {
+    let fields = std.text.words_views(line)
+    if fields.len() < 4 { return true }
+    if fields[3] != "0A" && fields[3] != "0a" {
+        let state: Option<u64> = try std.num.parse_u64_radix(fields[3],16)
+        return fields[3].len() != 2 || state is .None
+    }
+    if fields.len() < 10 { return true }
+    let .Some(ino) = inode_number(fields[9]) else { return true }
+    let .Some(endpoint) = tcp_endpoint(fields[1],v6) else { return true }
+    sockets.insert(ino, endpoint)
+    true
+}
+
+priv fn tcp_table(path: str, v6: bool, mut sockets: Map<u64, model.Listener>) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(stat.kind is .File) { return false }
+    let bytes = std.bytes.Bytes.new()
+    let start = 0u64
+    let header = false
+    while bytes.len() < TCP_TABLE_BYTES {
+        let count = std.sys.Fs.read_at(fd,bytes.len(),TCP_CHUNK,mut bytes) ?? return false
+        while start < bytes.len() {
+            let end = std.bytes.find_byte(bytes.view_of(),start,bytes.len(),'\n')
+            if end-start > 1024 { return false }
+            if end == bytes.len() { break }
+            let line = std.text.from_utf8_slice(bytes.view_range(start,end)) ?? return false
+            start = end+1
+            if !header {
+                if !line.contains("local_address") || !line.contains("inode") { return false }
+                header = true
+            } else if !tcp_row(line,v6,mut sockets) { return true }
+        }
+        if count < TCP_CHUNK { return header && start == bytes.len() }
+    }
+    false
+}
+
+priv fn tcp_index() -> TcpIndex needs { std.sys.Fs } {
+    let tcp = TcpIndex {}
+    let v4 = tcp_table("/proc/net/tcp",false,mut tcp.sockets)
+    let v6 = tcp_table("/proc/net/tcp6",true,mut tcp.sockets)
+    // IPv6 may be disabled. Keep results from either readable family.
+    tcp.ok = v4 || v6
+    tcp
+}
+
+priv fn socket_inode(link: [u8]) -> Option<u64> {
+    // Limit readlinkat to 32 bytes. Even a 20-digit inode fits in 29.
+    if link.len() < 10 || link.len() > 29 || link[0] != 's' || link[link.len()-1] != ']' { return .None }
+    let text = std.text.from_utf8_slice(link) ?? return .None
+    if !text.starts_with("socket:[") { return .None }
+    inode_number(text[8..text.len()-1])
+}
+
+// dup, fork and SO_REUSEPORT can expose an endpoint more than once.
+// Deduplicate within each row, keeping all processes sharing the socket.
+priv fn add_endpoint(mut out: Vec<model.Listener>, endpoint: model.Listener) {
+    for e in out {
+        if e.port == endpoint.port && e.v6 == endpoint.v6 && e.address == endpoint.address { return }
+    }
+    out.push(endpoint.clone())
+}
+
+priv fn same_process(pid: u64, stamp: u64) -> bool needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow("/proc/$pid/stat",4096) ?? return false
+    let .Some(stat) = parse_stat(std.text.from_utf8_lossy(data.view_of())) else { return false }
+    stamp != 0 && stat.pid == pid && stat.sample.stamp == stamp
+}
+
+priv fn process_listeners(pid: u64, stamp: u64, mut tcp: TcpIndex) -> Vec<model.Listener>
+    needs { std.sys.Fs, std.os.Libc } {
+    let out: Vec<model.Listener> = []
+    if stamp == 0 || tcp.sockets.is_empty() || tcp.pids == 0 || tcp.fds == 0 || tcp.ports == 0 { return out }
+    tcp.pids -= 1
+    let dir = std.os.DirFd.open_dir_nofollow("/proc/$pid/fd") ?? return out
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur = std.os.DirCursor.new()
+    let target: [u8;32] = [0u8;32]
+    let limit = std.num.min(TCP_PORTS_PER_PID,tcp.ports)
+    let checks = std.num.min(TCP_FDS_PER_PID,tcp.fds)
+    for _ in 0..checks {
+        let next = cur.next(dir,mut tcp.buffer,4096) ?? break
+        let .Some(entry) = next else { break }
+        tcp.fds -= 1
+        if entry.name_len > 10 || (entry.dtype != 0 && entry.dtype != 10) { continue }
+        let name = std.text.from_utf8_slice(tcp.buffer.view_range(entry.name_off,entry.name_off+entry.name_len)) ?? continue
+        let _ = std.num.parse_u64(name) ?? continue
+        let n = std.os.readlinkat(dir,name,mut target[0..32]) ?? continue
+        let .Some(ino) = socket_inode(target[0..n]) else { continue }
+        let .Some(endpoint) = tcp.sockets.get_view(ino) else { continue }
+        add_endpoint(mut out,endpoint)
+        if out.len() >= limit { break }
+    }
+    if out.is_empty() { return out }
+    // A numeric PID may be reused between the process sample and fd walk.
+    if !same_process(pid,stamp) { return [] }
+    tcp.ports -= out.len()
+    out.sort_by({ a, b => if a.port != b.port { a.port.cmp(b.port) } else { a.address.cmp(b.address) } })
+    out
+}

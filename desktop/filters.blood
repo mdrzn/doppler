@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 namespace desktop
 
-priv const PRESETS: [str;7] = ["mem>500mb","cpu>1%","io>1mb","os:wsl","pid:","ppid:","project:"]
-priv const EXPLAIN: [str;7] = ["Over 500 MiB of memory","Over 1% CPU","Over 1 MiB/s of I/O","All WSL distributions",
-    "Process ID","Children of a PID","Git folder name"]
+priv const PRESETS: [str;11] = ["mem>500mb","cpu>1%","io>1mb","os:wsl","pid:","ppid:","project:","port:","has:port","gpu>1%","vram>1gb"]
+priv const EXPLAIN: [str;11] = ["Over 500 MiB of memory","Over 1% CPU","Over 1 MiB/s of I/O","All WSL distributions",
+    "Process ID","Children of a PID","Git folder name","TCP port number","Any TCP listener","Over 1% GPU","Over 1 GiB dedicated"]
 
 priv fn apply_preset(mut s: Screen, index: u64) {
-    if index >= 7 { return }
+    if index >= PRESETS.len() { return }
     // A group drill-down embeds an exact executable name, while a quick
     // filter always starts from the original list or application query.
     if s.group_back || !model.valid_search(s.query.text) { reset_text(mut s) }
@@ -22,20 +22,22 @@ priv fn apply_preset(mut s: Screen, index: u64) {
 priv fn filter_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let w = 328i32
     let x = std.num.max(8i32,c.w-gap(c.w)-173-w)
-    let y = 110i32
-    floating(c,mut hits,x,y,w,325)
+    let step = std.num.min(34i32,(c.h-144)/11)
+    let height = 80+11*step
+    let y = std.num.min(110i32,c.h-height-8)
+    floating(c,mut hits,x,y,w,height)
     label(c,x+18,y+6,w-40,32,"Search filters",1,PAPER,0)
     label(c,x+18,y+36,w-30,20,"Combine filters with a process name.",6,SOFT,0)
     hairline(c,x+12,y+65,w-24,BORDER)
-    for k in 0u64..7 {
-        let id = k+85
-        let row = y+72+k.to_i32()*35
-        if id == s.hovered { tile(c,x+7,row,w-14,35,7,BORDER) }
+    for k in 0..PRESETS.len() {
+        let id = if k < 7 { k+85 } else { k+260 }
+        let row = y+72+k.to_i32()*step
+        if id == s.hovered { tile(c,x+7,row,w-14,step,7,BORDER) }
         let col = if k == 0 { ICE } else if k == 1 { RED } else if k == 2 { AMBER } else if k == 3 { MINT } else { SOFT }
-        label(c,x+18,row,181,35,EXPLAIN[k],6,PAPER,0)
+        label(c,x+18,row,181,step,EXPLAIN[k],6,PAPER,0)
         let size = measure(c,PRESETS[k],16)+15
-        card(c,x+w-18-size,row+6,size,23,5,PANEL,BORDER)
-        label(c,x+w-18-size,row+6,size,23,PRESETS[k],16,col,1)
-        target(mut hits,id,x+7,row,w-14,35)
+        card(c,x+w-18-size,row+(step-23)/2,size,23,5,PANEL,BORDER)
+        label(c,x+w-18-size,row+(step-23)/2,size,23,PRESETS[k],16,col,1)
+        target(mut hits,id,x+7,row,w-14,step)
     }
 }

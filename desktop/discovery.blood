@@ -1,0 +1,488 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// Navigation destinations use stable process identities, never last frame's PID
+// index. A project may remain selected while its largest process changes.
+priv struct WorkKey {
+    priv root: Pick
+    priv project: str
+    priv project_id: u64
+}
+
+@derive(Copy)
+priv struct SocketRow {
+    priv it: model.Item
+    priv owner: u64
+    priv which: u64
+    priv port: u64
+}
+
+priv struct Explore {
+    priv port_page: u64 = 0
+    priv port_key: Option<WorkKey> = .None
+    priv groups: Vec<model.Workload> = []
+    priv active: Option<WorkKey> = .None
+    priv position: u64 = 0
+    priv sockets: Vec<SocketRow> = []
+    priv changes: Vec<u64> = []
+    priv tab: u64 = 0
+    priv focus: u64 = 0
+    priv order: u64 = 0
+    priv reverse: bool = false
+    priv prior_text: str = ""
+    priv prior_offset: u64 = 0
+    priv prior_scope: u64 = 0
+    priv prior_origin: str = ""
+}
+
+priv fn work_page(s: Screen) -> bool { s.page == 2 || s.page == 5 }
+priv fn exploring(s: Screen) -> bool { (work_page(s) && s.explore.active is .None) || s.page == 6 || s.page == 7 }
+priv fn searchable(s: Screen) -> bool { is_list(s) || exploring(s) }
+
+priv fn explore_count(s: Screen) -> u64 {
+    if work_page(s) { return s.explore.groups.len() }
+    if s.page == 6 { return s.explore.sockets.len() }
+    s.explore.changes.len()
+}
+
+priv fn explore_top(s: Screen, h: i32) -> i32 {
+    if work_page(s) && h >= 580 { return 240 }
+    if work_page(s) { return 154 }
+    202
+}
+
+priv fn explore_step(s: Screen) -> i32 {
+    if work_page(s) { return if s.prefs.compact { 46i32 } else { 60i32 } }
+    if s.prefs.compact { 32 } else { 43 }
+}
+
+priv fn explore_room(s: Screen, h: i32) -> u64 {
+    std.num.max(1i32,(h-explore_top(s,h)-FOOT)/explore_step(s)).to_u64()
+}
+
+priv fn active_work(s: Screen, g: model.Workload, key: WorkKey) -> bool {
+    if s.page == 2 { return matches_key(s,g.root,key.root) }
+    key.root.linux == (g.root.source != 0) && key.root.origin == s.sources[g.root.source].name &&
+        key.project == g.project && key.project_id == g.project_id
+}
+
+priv fn rebuild_work(mut s: Screen) {
+    let groups = model.workloads(s.sources,s.items,s.page == 2)
+    let by = s.explore.order
+    let rev = s.explore.reverse
+    if by != 0 || rev {
+        groups.sort_by(|a: model.Workload,b: model.Workload| -> std.Ordering {
+            let field: std.Ordering = if by == 1 { a.name.cmp(b.name) } else if by == 2 { b.members.len().cmp(a.members.len()) }
+                else if by == 3 && a.cpu != b.cpu { if a.cpu > b.cpu { .Less } else { .Greater } }
+                else { b.memory.cmp(a.memory) }
+            if !rev || field is .Equal { field } else if field is .Less { .Greater } else { .Less }
+        })
+    }
+    s.explore.position = 0
+    if s.explore.active is .Some(key) {
+        let keep = Set.new<u64>()
+        let src = for i in 0..groups.len() {
+            if active_work(s,groups[i],key) {
+                s.explore.position = i+1
+                for it in groups[i].members { keep.insert(it.index) }
+                break groups[i].root.source
+            }
+        } else { s.sources.len() }
+        let visible: Vec<model.Item> = []
+        for it in s.items {
+            if it.source == src && keep.contains(it.index) { visible.push(it) }
+        }
+        s.items = move visible
+    }
+    s.explore.groups = move groups
+}
+
+priv fn open_work(mut s: Screen, index: u64) {
+    if index >= s.explore.groups.len() { return }
+    let g = s.explore.groups[index]
+    let key = WorkKey { root: pick(s,g.root), project: g.project.clone(), project_id: g.project_id }
+    s.explore.active = .Some(move key)
+    s.explore.prior_text = s.query.text.clone()
+    s.explore.prior_offset = s.offset
+    s.explore.prior_origin = s.query.origin.clone()
+    s.explore.prior_scope = s.query.scope
+    reset_text(mut s)
+    s.search = false
+    s.query.tree = s.page == 2
+    s.explore.focus = 0
+    refresh(mut s)
+}
+
+priv fn all_work(mut s: Screen) {
+    s.explore.active = .None
+    s.picked = .None
+    s.folds.clear()
+    s.query = model.Query { text: s.explore.prior_text.clone(), scope: s.explore.prior_scope, origin: s.explore.prior_origin.clone() }
+    s.edit_at = s.query.text.len()
+    s.anchor = s.edit_at
+    s.offset = s.explore.prior_offset
+    s.search = false
+    refresh(mut s)
+}
+
+priv fn loopback(addr: str) -> bool {
+    addr.starts_with("127.") || addr == "::1" || addr.starts_with("::ffff:127.")
+}
+
+priv fn wildcard(addr: str) -> bool { addr == "0.0.0.0" || addr == "::" }
+
+priv fn endpoint_text(addr: model.Listener) -> str {
+    if addr.v6 { "[${addr.address}]:${addr.port}" } else { "${addr.address}:${addr.port}" }
+}
+
+// Build the URL from a fixed loopback literal and validated integer only.
+// Never pass a process string, distro name, or a remote address to the shell.
+priv fn local_url(addr: model.Listener) -> str {
+    if addr.port == 0 || addr.port > 65535 { return "" }
+    if addr.address == "::1" || addr.address == "::" { return "http://[::1]:${addr.port}/" }
+    if addr.address == "127.0.0.1" || addr.address == "0.0.0.0" || addr.address == "::ffff:127.0.0.1" {
+        return "http://127.0.0.1:${addr.port}/"
+    }
+    ""
+}
+
+priv fn rebuild_sockets(mut s: Screen) {
+    scope_ports(mut s)
+    let roots = [model.session_roots(src) for src in s.sources]
+    let all: Vec<SocketRow> = []
+    let tab = s.explore.tab
+    let ports: Vec<u64> = []
+    for word in std.text.split_whitespace(std.text.ascii_lower_str(s.query.text)) {
+        if word.starts_with("port:") { ports.push(std.num.parse_u64(word[5..word.len()]) ?? 0) }
+    }
+    if port_number(s.query.text) is .Some(n) { ports.push(n) }
+    for it in s.items {
+        let row = s.sources[it.source].rows[it.index]
+        for j in 0..row.listeners.len() {
+            let addr = row.listeners[j]
+            if addr.port == 0 || addr.port > 65535 || addr.address == "" { continue }
+            if !ports.is_empty() && !ports.contains(addr.port) { continue }
+            if tab == 1 && !loopback(addr.address) { continue }
+            if tab == 2 && !wildcard(addr.address) { continue }
+            if tab == 3 && (loopback(addr.address) || wildcard(addr.address)) { continue }
+            all.push(SocketRow { it, owner: roots[it.source][it.index], which: j, port: addr.port })
+        }
+    }
+    let by = s.explore.order
+    let reverse = s.explore.reverse
+    all.sort_by(|a: SocketRow,b: SocketRow| -> std.Ordering {
+        let left = s.sources[a.it.source].rows[a.it.index]
+        let right = s.sources[b.it.source].rows[b.it.index]
+        let field: std.Ordering = if by == 1 { left.name.cmp(right.name) } else if by == 2 { left.pid.cmp(right.pid) }
+            else if by == 3 { left.listeners[a.which].address.cmp(right.listeners[b.which].address) }
+            else { a.port.cmp(b.port) }
+        if field is .Equal {
+            if a.port != b.port { a.port.cmp(b.port) }
+            else if a.it.source != b.it.source { a.it.source.cmp(b.it.source) }
+            else if left.pid != right.pid { left.pid.cmp(right.pid) }
+            else { left.listeners[a.which].address.cmp(right.listeners[b.which].address) }
+        } else if !reverse { field } else if field is .Less { .Greater } else { .Less }
+    })
+    s.explore.sockets = move all
+}
+
+priv fn change_at(s: Screen, k: u64) -> Change {
+    let i = s.explore.changes[k]
+    if s.explore.tab == 3 { s.book.detached[i].clone() } else { s.book.events[i].clone() }
+}
+
+priv fn match_change(event: Change, scope: u64, origin: str, tab: u64, text: str) -> bool {
+    let key = event.task.key
+    if (scope == 1 && key.linux) || (scope == 2 && !key.linux) { return false }
+    if origin != "" && key.origin != origin { return false }
+    if tab == 1 && event.kind != STARTED { return false }
+    if tab == 2 && event.kind != STOPPED { return false }
+    if text == "" { return true }
+    let line = "${key.name} ${key.pid} ${key.origin} ${event.task.project} ${event.parent} ${event.task.port}"
+    std.text.ascii_lower_str(line).contains(text)
+}
+
+priv fn rebuild_changes(mut s: Screen) {
+    let tab = s.explore.tab
+    let text = std.text.ascii_lower_str(s.query.text.trim())
+    let n = if tab == 3 { s.book.detached.len() } else { s.book.events.len() }
+    let indices: Vec<u64> = []
+    for k in 0..n {
+        let i = n-1-k
+        let hit = if tab == 3 { match_change(s.book.detached[i],s.query.scope,s.query.origin,tab,text) }
+            else { match_change(s.book.events[i],s.query.scope,s.query.origin,tab,text) }
+        if hit { indices.push(i) }
+    }
+    s.explore.changes = move indices
+}
+
+priv fn rebuild_explore(mut s: Screen) {
+    if work_page(s) { rebuild_work(mut s) }
+    if s.page == 6 { rebuild_sockets(mut s) }
+    if s.page == 7 { rebuild_changes(mut s) }
+    if exploring(s) {
+        let n = explore_count(s)
+        s.explore.focus = std.num.min(s.explore.focus,n)
+        if s.offset >= n { s.offset = 0 }
+    }
+}
+
+// Take an anchor before replacing source rows or rotating the event buffer.
+// A keyboard action should follow the highlighted process across reorderings.
+priv enum Anchor {
+    Work(WorkKey)
+    Socket { owner: Pick, port: u64, address: str }
+    Event(Change)
+}
+
+priv fn row_anchor(s: Screen) -> Option<Anchor> {
+    let n = s.explore.focus
+    if n == 0 || !exploring(s) || n > explore_count(s) { return .None }
+    let i = n-1
+    if work_page(s) {
+        let g = s.explore.groups[i]
+        return .Some(Anchor.Work(WorkKey { root: pick(s,g.root), project: g.project.clone(), project_id: g.project_id }))
+    }
+    if s.page == 6 {
+        let v = s.explore.sockets[i]
+        let ep = s.sources[v.it.source].rows[v.it.index].listeners[v.which]
+        return .Some(Anchor.Socket { owner: pick(s,v.it), port: ep.port, address: ep.address.clone() })
+    }
+    .Some(Anchor.Event(change_at(s,i)))
+}
+
+priv fn locate_anchor(s: Screen, anchor: Anchor) -> u64 {
+    match anchor {
+        .Work(key) => {
+            for i in 0..s.explore.groups.len() {
+                if active_work(s,s.explore.groups[i],key) { return i+1 }
+            }
+        }
+        .Socket { owner, port, address } => {
+            for i in 0..s.explore.sockets.len() {
+                let v = s.explore.sockets[i]
+                if v.port != port || !matches_key(s,v.it,owner) { continue }
+                if s.sources[v.it.source].rows[v.it.index].listeners[v.which].address == address { return i+1 }
+            }
+        }
+        .Event(e) => {
+            for i in 0..s.explore.changes.len() {
+                let v = change_at(s,i)
+                if v.clock == e.clock && v.kind == e.kind && v.task.key == e.task.key &&
+                    v.task.port == e.task.port && v.task.address == e.task.address { return i+1 }
+            }
+        }
+    }
+    0
+}
+
+priv fn follow_row(mut s: Screen, anchor: Option<Anchor>, previous: u64) {
+    let .Some(mark) = anchor else { return }
+    let focus = locate_anchor(s,mark)
+    s.explore.focus = focus
+    if focus == previous || focus == 0 { return }
+    let distance = previous-std.num.min(previous,s.offset)
+    s.offset = focus-std.num.min(focus,std.num.max(1u64,distance))
+}
+
+priv fn explore_nav(mut s: Screen, key: u64, h: i32) -> bool {
+    let n = explore_count(s)
+    let count = explore_room(s,h)
+    if n == 0 { return false }
+    let at = if s.explore.focus == 0 { std.num.min(s.offset,n-1) } else { std.num.min(n-1,s.explore.focus-1) }
+    if key == 33 { at -= std.num.min(at,count) }
+    else if key == 34 { at = std.num.min(n-1,at+count) }
+    else if key == 38 { if s.explore.focus != 0 && at > 0 { at -= 1 } }
+    else if key == 40 { if s.explore.focus != 0 { at = std.num.min(n-1,at+1) } }
+    else if key == 36 { at = 0 }
+    else if key == 35 { at = n-1 }
+    else { return false }
+    s.explore.focus = at+1
+    s.search = false
+    if at < s.offset { s.offset = at }
+    if at >= s.offset+count { s.offset = at+1-count }
+    true
+}
+
+priv fn port_number(text: str) -> Option<u64> {
+    let n: Option<u64> = try std.num.parse_u64(text.trim())
+    n
+}
+
+// A process opened from TCP or Activity can disappear while inspected.
+// Returning restores the page, filters and scroll position, not stale rows.
+priv struct Trail {
+    priv port_page: u64
+    priv port_key: Option<WorkKey>
+    priv page: u64
+    priv tab: u64
+    priv offset: u64
+    priv focus: u64
+    priv mark: Option<Anchor>
+    priv order: u64
+    priv reverse: bool
+    priv query: model.Query
+}
+
+priv fn drill(mut s: Screen, it: model.Item, h: i32) {
+    let trail = Trail { port_page: s.explore.port_page, port_key: s.explore.port_key.clone(), page: s.page, tab: s.explore.tab, mark: row_anchor(s), focus: s.explore.focus, offset: s.offset,
+        order: s.explore.order, reverse: s.explore.reverse, query: s.query.clone() }
+    jump(mut s,it,h)
+    s.trail = .Some(move trail)
+}
+
+priv fn back_to_source(mut s: Screen) {
+    let .Some(trail) = s.trail.clone() else { return }
+    toggle_page(mut s,trail.page)
+    s.query = trail.query.clone()
+    s.offset = trail.offset
+    s.edit_at = s.query.text.len()
+    s.anchor = s.edit_at
+    s.explore.port_key = trail.port_key.clone()
+    s.explore.port_page = trail.port_page
+    s.explore.tab = trail.tab
+    s.explore.focus = trail.focus
+    s.explore.order = trail.order
+    s.explore.reverse = trail.reverse
+    refresh(mut s)
+    follow_row(mut s,trail.mark,trail.focus)
+}
+
+priv fn socket_action(mut s: Screen, hwnd: u64, index: u64, launch: bool) needs { Win, ClipboardApi } {
+    if index >= s.explore.sockets.len() { return }
+    let entry = s.explore.sockets[index]
+    let r = s.sources[entry.it.source].rows[entry.it.index]
+    let ep = r.listeners[entry.which]
+    if launch {
+        let url = local_url(ep)
+        if url.is_empty() { return }
+        if Win.launch(hwnd,0,wide(url).view_of(),0,0,1) <= 32 { notify(mut s,"Could not open the default browser.") }
+    } else {
+        let address = endpoint_text(ep)
+        if copy_text(hwnd,address) { notify(mut s,"Copied $address") } else { notify(mut s,"The clipboard is busy.") }
+    }
+}
+
+priv fn choose_explore(mut s: Screen, k: u64, h: i32) {
+    if k >= explore_count(s) { return }
+    s.explore.focus = k+1
+    s.search = false
+    if work_page(s) { open_work(mut s,k); return }
+    if s.page == 6 { let it = s.explore.sockets[k].it; drill(mut s,it,h); return }
+    let e = change_at(s,k)
+    if e.kind != STOPPED && find_key(s,e.task.key) is .Some(it) { drill(mut s,it,h) }
+    else {
+        s.book.past = .Some(move e)
+        s.menu = 13
+        s.tip = false
+        s.keyboard = 0
+    }
+}
+
+priv fn explore_action(mut s: Screen, hwnd: u64, id: u64, h: i32) needs { Win, ClipboardApi } {
+    if id == 227 { clear_port_scope(mut s); return }
+    if id >= 210 && id <= 213 {
+        s.explore.tab = id-210
+        s.offset = 0
+        s.explore.focus = 0
+        refresh(mut s)
+    } else if id >= 220 && id <= 223 {
+        s.explore.reverse = id-220 == s.explore.order && !s.explore.reverse
+        s.explore.order = id-220
+        s.offset = 0
+        s.explore.focus = 0
+        refresh(mut s)
+    } else if s.page == 6 && id >= SESSION_LINK { inspect_owner(mut s,id-SESSION_LINK) }
+    else if s.page == 6 && id >= OPEN_ENDPOINT { socket_action(mut s,hwnd,id-OPEN_ENDPOINT,true) }
+    else if s.page == 6 && id >= COPY_ENDPOINT { socket_action(mut s,hwnd,id-COPY_ENDPOINT,false) }
+    else if id >= 1000 && id < FOLD { choose_explore(mut s,id-1000,h) }
+}
+
+priv fn ports_of(mut s: Screen, it: model.Item) {
+    let key = pick(s,it)
+    toggle_page(mut s,6)
+    s.explore.port_key = .Some(WorkKey { root: move key, project: "", project_id: 0 })
+    refresh(mut s)
+}
+
+priv fn explore_tip(s: Screen, id: u64) -> str {
+    if id == 227 { return "Show all listeners" }
+    if id >= SESSION_LINK { return "Inspect the agent session" }
+    if id >= OPEN_ENDPOINT && id-OPEN_ENDPOINT < s.explore.sockets.len() {
+        let item = s.explore.sockets[id-OPEN_ENDPOINT]
+        let ep = s.sources[item.it.source].rows[item.it.index].listeners[item.which]
+        return "Try ${local_url(ep)} in Windows"
+    }
+    if id >= COPY_ENDPOINT { return "Copy bound address and port" }
+    if id < 1000 || id-1000 >= explore_count(s) { return "" }
+    let k = id-1000
+    if s.page == 6 {
+        let item = s.explore.sockets[k]
+        let src = s.sources[item.it.source]
+        let r = src.rows[item.it.index]
+        let ep = r.listeners[item.which]
+        let agent = if item.owner < src.rows.len() { "   ·   ${src.rows[item.owner].name}  #${src.rows[item.owner].pid}" } else { "" }
+        return "${endpoint_text(ep)}    ·    ${r.name}  #${r.pid}$agent"
+    }
+    if s.page == 7 {
+        let event = change_at(s,k)
+        let parent = if event.parent == "" { "" } else { "   ·   Parent exited   ${event.parent}" }
+        return "${event.task.key.origin}    ·    PID ${event.task.key.pid}    ·    ${mem(event.task.memory)}$parent"
+    }
+    let g = s.explore.groups[k]
+    let suffix = if g.ports.is_empty() { "" } else { "    ·    ${port_list(g.ports)}" }
+    "${g.name}    ·    ${s.sources[g.root.source].name}    ·    ${g.members.len()} processes$suffix"
+}
+
+priv fn scope_ports(mut s: Screen) {
+    let .Some(filter_key) = s.explore.port_key else { return }
+    let items: Vec<model.Item> = []
+    if s.explore.port_page == 0 {
+        for it in s.items { if matches_key(s,it,filter_key.root) { items.push(it) } }
+    } else {
+        let agents = s.explore.port_page == 2
+        let groups = model.workloads(s.sources,s.items,agents)
+        for g in groups {
+            if agents && !matches_key(s,g.root,filter_key.root) { continue }
+            if !agents && (filter_key.project != g.project || filter_key.project_id != g.project_id ||
+                filter_key.root.origin != s.sources[g.root.source].name || filter_key.root.linux != (g.root.source != 0)) { continue }
+            for it in g.members { items.push(it) }
+            break
+        }
+    }
+    s.items = move items
+}
+
+priv fn group_ports(mut s: Screen) {
+    let .Some(key) = s.explore.active.clone() else { return }
+    let page = s.page
+    toggle_page(mut s,6)
+    s.explore.port_page = page
+    s.explore.port_key = .Some(move key)
+    refresh(mut s)
+}
+
+priv fn clear_port_scope(mut s: Screen) {
+    if s.explore.port_key is .None { return }
+    s.explore.port_key = .None
+    s.explore.port_page = 0
+    s.offset = 0
+    s.explore.focus = 0
+    refresh(mut s)
+}
+
+priv fn inspect_owner(mut s: Screen, index: u64) {
+    if index >= s.explore.sockets.len() { return }
+    let sock = s.explore.sockets[index]
+    let src = s.sources[sock.it.source]
+    if sock.owner >= src.rows.len() { return }
+    show_agent(mut s,model.Item { source: sock.it.source,index: sock.owner })
+}
+
+priv fn show_agent(mut s: Screen, root: model.Item) {
+    let key = pick(s,root)
+    toggle_page(mut s,2)
+    for i in 0..s.explore.groups.len() {
+        if matches_key(s,s.explore.groups[i].root,key) { open_work(mut s,i); return }
+    }
+}

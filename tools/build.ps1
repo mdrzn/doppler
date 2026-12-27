@@ -60,7 +60,15 @@ try {
 
     foreach ($doc in @('LICENSE', 'README.md', 'BLOOD-LICENSE.txt', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt')) {
         if (Test-Path -LiteralPath $doc -PathType Leaf) {
-            Copy-Item -LiteralPath $doc -Destination $stage
+            if ($doc -eq 'README.md') {
+                # Keep the offline manual complete without broken links to
+                # screenshots that only ship in the source repository.
+                $text = [IO.File]::ReadAllText((Join-Path $root $doc))
+                $text = $text -replace '(?m)^(!\[.*?\]\(docs/[^)]+\.png\)|\*The screenshots use .*?\*)\r?\n(\r?\n)?', ''
+                [IO.File]::WriteAllText((Join-Path $stage $doc), $text, [Text.UTF8Encoding]::new($false))
+            } else {
+                Copy-Item -LiteralPath $doc -Destination $stage
+            }
         }
     }
 

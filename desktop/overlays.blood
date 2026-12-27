@@ -23,7 +23,7 @@ priv fn row_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let .Some(it) = selected_row(s) else { return }
     let r = s.sources[it.source].rows[it.index]
     let w = 248i32
-    let h = 315i32
+    let h = 383i32
     let x = std.num.max(8i32,std.num.min(c.w-w-8,s.menu_x))
     let y = std.num.max(52i32,std.num.min(c.h-h-8,s.menu_y))
     floating(c,mut hits,x,y,w,h)
@@ -39,14 +39,16 @@ priv fn row_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     option_line(c,s,mut hits,a,y+148,b,36,0xe8c8,"Copy name","",true)
     option_line(c,s,mut hits,a,y+182,b,37,0xe8c8,if it.source == 0 { "Copy executable path" } else { "Copy project" },"",if it.source == 0 { r.stamp != 0 } else { !r.project.is_empty() })
     option_line(c,s,mut hits,a,y+216,b,76,0xe8a7,"Show children","",child_count(s,it) > 0)
-    hairline(c,x+8,y+258,w-16,BORDER)
-    option_line(c,s,mut hits,a,y+267,b,30,0xe71a,if it.source == 0 { "End task…" } else { "Send SIGTERM…" },"Del",r.can_end)
+    option_line(c,s,mut hits,a,y+250,b,99,0xe839,"Listening ports","",!r.listeners.is_empty())
+    option_line(c,s,mut hits,a,y+284,b,228,0xe756,"Go to agent session","",model.agent_owner(s.sources[it.source],it.index) is .Some(_))
+    hairline(c,x+8,y+326,w-16,BORDER)
+    option_line(c,s,mut hits,a,y+335,b,30,0xe71a,if it.source == 0 { "End task…" } else { "Send SIGTERM…" },"Del",r.can_end)
 }
 
 priv fn display_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     let x = c.w-gap(c.w)-242
     let y = 110i32
-    floating(c,mut hits,x,y,242,196)
+    floating(c,mut hits,x,y,242,232)
     label(c,x+18,y+7,200,30,"View options",8,PAPER,0)
     hairline(c,x+9,y+40,224,BORDER)
     let names = ["Compact rows","Show charts","Always on top"]
@@ -61,7 +63,8 @@ priv fn display_menu(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
         target(mut hits,id,x+6,b,230,34)
     }
     hairline(c,x+9,y+151,224,BORDER)
-    option_line(c,s,mut hits,x+6,y+155,230,5,0xe713,"All settings","Ctrl+5",true)
+    option_line(c,s,mut hits,x+6,y+155,230,239,0xe8a9,"Choose columns…","",!s.grouped)
+    option_line(c,s,mut hits,x+6,y+190,230,5,0xe713,"All settings","Ctrl+5",true)
 }
 
 priv fn shortcuts(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
@@ -72,10 +75,10 @@ priv fn shortcuts(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
     floating(c,mut hits,x,y,w,h)
     label(c,x+25,y+9,w-88,50,"Keyboard shortcuts",4,PAPER,0)
     tool(c,s,mut hits,39,x+w-48,y+16,31,0xe711,false)
-    let name = ["Find a process","Select all search text","Clear or dismiss","Previous / next","First / last","Page up / down","Expand / collapse","Copy selected PID",
-        "Pin or unpin","Process menu","Pause or resume","Refresh now","Switch pages","Show shortcuts","Move focus","Close Doppler"]
-    let keys = ["Ctrl F","Ctrl A","Esc","↑   ↓","Home   End","PgUp  PgDn","→   ←","Ctrl C",
-        "Ctrl D","Shift F10","Space","F5","Ctrl 1 – 5","F1","Tab","Alt F4"]
+    let name = ["Search commands","Find file users","Clear or dismiss","Previous / next","First / last","Page up / down","Expand / collapse","Copy selected PID",
+        "Pin or unpin","Process menu","Pause or resume","Refresh now","Switch pages","Show shortcuts","Move focus","Find a process"]
+    let keys = ["Ctrl Shift P","Ctrl O","Esc","↑   ↓","Home   End","PgUp  PgDn","→   ←","Ctrl C",
+        "Ctrl D","Shift F10","Space","F5","Ctrl 1 – 8","F1","Tab","Ctrl F"]
     let width = (w-72)/2
     let step = (h-78)/8
     for i in 0u64..16 {
@@ -161,6 +164,8 @@ priv fn help_text(c: Canvas, s: Screen) -> str needs { Win } {
     let id = s.hovered
     if id >= 1 && id <= 5 && side(c.w) < 90 { return NAMES[id-1].clone() }
     if id >= 101 && id < 190 && id-100 < s.sources.len() { return s.sources[id-100].name.clone() }
+    if id >= 93 && id <= 95 && side(c.w) < 90 { return NAMES[id-88].clone() }
+    if exploring(s) && id >= 1000 { return explore_tip(s,id) }
     if id >= GROUP && id-GROUP < s.apps.len() {
         let g = s.apps[id-GROUP]
         let origin = s.sources[g.representative.source].name
@@ -173,15 +178,17 @@ priv fn help_text(c: Canvas, s: Screen) -> str needs { Win } {
         let it = s.items[id-1000]
         let row = s.sources[it.source].rows[it.index]
         let width = workspace_width(s,c.full)
-        let b = columns(main_x(width),table_width(s,width),s.page == 2)
+        let b = list_columns(s,main_x(width),table_width(s,width))
         if s.mx >= b.io && s.mx < b.extra && row.io_read >= 0.0 && row.io_write >= 0.0 {
             return "Read  ${rate(row.io_read)}     ·     Write  ${rate(row.io_write)}"
         }
-        if b.pid-b.src < 72 { return "${row.name}    ·    ${s.sources[it.source].name}    ·    PID ${row.pid}" }
+        if badge_width(c,b.pid-b.src-10,s.sources[it.source].name) == 0 { return "${row.name}    ·    ${s.sources[it.source].name}    ·    PID ${row.pid}" }
         if measure(c,row.name,0)+75+it.depth.to_i32()*15 > b.parent-b.x { return row.name.clone() }
         return ""
     }
     match id {
+        96 => "Back to all groups   Esc", 97 => "Inspect all ports in this group",
+        98 => "Back to the previous view   Esc", 99 => "Inspect listening ports",
         6 => "Keyboard shortcuts   F1", 7 => "Minimize",
         9 => "Close", 10 => "Search   Ctrl+F", 11 => if s.paused { "Resume   Space" } else { "Pause   Space" },
         13 => "Windows processes", 14 => "All WSL distributions", 15 => "Process tree", 16 => "Clear search",
@@ -192,6 +199,11 @@ priv fn help_text(c: Canvas, s: Screen) -> str needs { Win } {
         55 => if guest_index(s) == 0 { "WSL 2 memory" } else { "${s.sources[guest_index(s)].name}   ·   Guest memory" },
         56 => "Busiest GPU engine", 57 => "Disk reads and writes", 58 => "Network traffic",
         22 => "CPU history uses each process’s own scale", 23 => "Bars compare memory to the largest visible process",
+        230 => "Busiest GPU engine for this process",
+        231 => "Dedicated GPU memory reported for this process",
+        232 => "Sort by lowest TCP port",
+        294 => "Search commands   Ctrl+Shift+P",
+        295 => "Find processes using a local file   Ctrl+O",
         75 => "Read and write throughput, including non-disk I/O",
         92 => "≥ indicates a partial total for processes with I/O counters",
         76 => "Filter by parent PID in this environment",
@@ -211,6 +223,11 @@ priv fn overlays(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
         if s.menu == 5 { logs_panel(c,s,mut hits) }
         if s.menu == 7 { error_panel(c,s,mut hits) }
         if s.menu == 8 { filter_menu(c,s,mut hits) }
+        if s.menu == 9 { timeline_panel(c,s,mut hits) }
+        if s.menu == 11 { command_panel(c,s,mut hits) }
+        if s.menu == 12 { file_panel(c,s,mut hits) }
+        if s.menu == 13 { past_panel(c,s,mut hits) }
+        if s.menu == 10 { column_options(c,s,mut hits) }
         return
     }
     if s.notice != "" {

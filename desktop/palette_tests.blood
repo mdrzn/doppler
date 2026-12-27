@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn palette_example(mut s: Screen, query: str) {
+    palette_open(mut s)
+    for code in std.utf16.utf8_to_utf16(query) { palette_type(mut s,code.to_u64()) }
+}
+
+test "Command search ranks titles, aliases and unordered words without changing the process filter" {
+    let s = test_screen()
+    s.query.text = "os:wsl"
+    s.search = true
+    s.edit_at = 6
+    palette_example(mut s,"VRAM sort")
+    assert s.menu == 11 && !s.search && palette_action(s,0) == 231
+    palette_example(mut s,"cpu hist")
+    assert palette_action(s,0) == 53
+    palette_example(mut s,"gpu")
+    assert s.palette.options.len() >= 3
+    palette_example(mut s,"tcp ports")
+    assert palette_action(s,0) == 94
+    palette_example(mut s,"  git  ")
+    assert palette_action(s,0) == 93 || palette_action(s,0) == 91
+    palette_example(mut s,"LOCKED")
+    assert palette_action(s,0) == 295
+    palette_example(mut s,"ctrl+o")
+    assert palette_action(s,0) == 295
+    palette_example(mut s,"codeX")
+    assert palette_action(s,0) == 3
+    palette_example(mut s,"vram>1gb")
+    assert palette_action(s,0) == 270
+    assert s.query.text == "os:wsl" && s.edit_at == 6 && s.page == 0
+}
+
+test "The palette only returns declared local non-destructive actions" {
+    let s = test_screen()
+    palette_open(mut s)
+    let seen = Set.new<u64>()
+    let allowed: Vec<u64> = [1u64,2,3,4,5,6,10,11,15,22,23,27,28,29,43,44,46,47,48,
+        53,54,55,56,57,58,75,85,86,87,88,89,90,91,93,94,95,230,231,232,239,267,268,269,270,295]
+    assert s.palette.options.len() == allowed.len()
+    for i in 0..COMMANDS.len() {
+        let id = palette_action(s,i+600)
+        assert allowed.contains(id) && seen.insert(id)
+    }
+    assert palette_action(s,59) == 0 && palette_action(s,699) == 0 && palette_action(s,1000) == 0
+    palette_example(mut s,"projects")
+    assert palette_action(s,600) == 0 && palette_action(s,0) == 93
+    palette_example(mut s,"end task")
+    assert s.palette.options.len() == 0 && palette_action(s,0) == 0
+    assert palette_key(mut s,40,520)
+    assert !palette_key(mut s,13,520)
+    assert palette_key(mut s,27,520)
+    assert s.menu == 0 && palette_action(s,600) == 0
+}
+
+test "Command navigation stays visible across wraps, wheel input and resizes" {
+    let s = test_screen()
+    palette_open(mut s)
+    let n = COMMANDS.len()
+    assert palette_key(mut s,38,450) && s.palette.at == n-1
+    assert palette_key(mut s,40,830) && s.palette.at == 0
+    assert !palette_key(mut s,32,810) && !palette_key(mut s,65,810)
+    for height in [450i32,490,580,630,900,2160] {
+        let room = palette_count(height)
+        assert room > 0 && room <= 10
+        assert room.to_i32()*40+111+BAR+8 <= height
+        for key in [35u64,33,38,34,36,9,38,38,33] {
+            assert palette_key(mut s,key,height)
+            assert s.palette.first <= s.palette.at && s.palette.at < s.palette.first+room
+            assert s.palette.at < n && palette_action(s,0) != 0
+        }
+        palette_wheel(mut s,400,height)
+        assert s.palette.first == n-room && s.palette.at >= s.palette.first
+        palette_wheel(mut s,-400,height)
+        assert s.palette.first == 0 && s.palette.at < room
+        assert palette_key(mut s,35,height)
+        palette_type(mut s,67)
+        assert s.palette.first == 0 && s.palette.at == 0
+        assert palette_key(mut s,8,height)
+    }
+}
+
+test "Palette typing handles UTF-16 boundaries and recovers after empty results" {
+    let s = test_screen()
+    palette_example(mut s,"🌐")
+    assert s.palette.query == "🌐" && s.palette.options.is_empty()
+    assert palette_key(mut s,8,720)
+    assert s.palette.query.is_empty() && s.palette.options.len() == COMMANDS.len()
+    palette_type(mut s,0xdc00)
+    assert s.palette.query.is_empty()
+    palette_type(mut s,13)
+    for _ in 0u64..58 { palette_type(mut s,0xe8) }
+    assert s.palette.query.len() == 96
+    assert palette_key(mut s,8,720) && s.palette.query.len() == 94
+    s.paused = true
+    palette_example(mut s,"resume monitoring")
+    assert palette_action(s,0) == 11
+}

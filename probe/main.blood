@@ -21,13 +21,26 @@ priv fn read(path: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(bytes)
 }
 
-// Cache only during this invocation, including misses for shared ancestors.
-// Only the repository's final directory name leaves the probe.
-priv fn project(cwd: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } {
-    if !cwd.starts_with("/") || cwd.ends_with(" (deleted)") { return "" }
+// A worktree has its own .git file. Use that marker's identity rather
+// than resolving its target in the shared repository. Zero means unknown.
+@overflow(wrap)
+priv fn project_id(marker: std.sys.Stat, root: str) -> u64 {
+    let id = 14695981039346656037u64
+    if marker.file_id() is .Some(file) {
+        id = (id ^ file.dev) * 1099511628211u64
+        id = (id ^ file.low) * 1099511628211u64
+    } else {
+        for i in 0..root.len() { id = (id ^ root.byte(i).to_u64()) * 1099511628211u64 }
+    }
+    if id == 0 { 1u64 } else { id }
+}
+
+// Keep paths inside this invocation. Cache misses for shared ancestors too.
+priv fn project(cwd: str, mut cache: Map<str, (str, u64)>) -> (str, u64) needs { std.sys.Fs } {
+    if !cwd.starts_with("/") || cwd.ends_with(" (deleted)") { return ("", 0u64) }
     let dir = cwd.clone()
     let walked: Vec<str> = []
-    let result = ""
+    let result = ("", 0u64)
     while dir != "/" && !dir.is_empty() {
         if cache.lookup(dir) is .Some(found) {
             result = found
@@ -39,7 +52,7 @@ priv fn project(cwd: str, mut cache: Map<str, str>) -> str needs { std.sys.Fs } 
             continue
         }
         if info.kind is .Dir || info.kind is .File {
-            result = label(std.path.file_name(dir) ?? "")
+            result = (label(std.path.file_name(dir) ?? ""), project_id(info, dir))
             break
         }
         dir = std.path.parent(dir) ?? ""
@@ -133,7 +146,7 @@ priv fn program_name(name: str, exe: str) -> str {
     name.clone()
 }
 
-priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fails { Problem } {
+priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, std.os.Libc, Linux } fails { Problem } {
     let self_pid = Linux.pid().to_u64()
     let uid = own_uid(self_pid)
     let page_size = Linux.page_size()
@@ -148,7 +161,8 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fa
     }
     let elapsed = delta(before.total, after.total)
     let busy = delta(delta(before.idle, after.idle), elapsed)
-    let projects: Map<str, str> = Map.new()
+    let projects: Map<str, (str, u64)> = Map.new()
+    let tcp = tcp_index()
     let rows = Vec.with_capacity<model.Row>(entries.len())
     for e in entries {
         let pid = e.pid
@@ -158,15 +172,16 @@ priv fn snapshot() -> model.Source needs { std.sys.Fs, std.sys.Clock, Linux } fa
         let (io_read, io_write) = process_io(prev, e.sample)
         let can_end = eligible(pid, self_pid, stamp, e.state) && same_user(uid, pid)
         let cwd = std.sys.Fs.read_link("/proc/$pid/cwd") ?? ""
-        let repo = project(cwd, mut projects)
+        let (repo, project_id) = project(cwd, mut projects)
+        let listeners = process_listeners(pid, stamp, mut tcp)
         let rss = if e.rss <= std.u64.MAX / page_size.to_u64() { e.rss * page_size.to_u64() } else { 0u64 }
         let exe = if e.name.contains(".") { std.sys.Fs.read_link("/proc/$pid/exe") ?? "" } else { "" }
         rows.push(model.Row {
             name: program_name(e.name, exe), pid, ppid: e.ppid, stamp, cpu, memory: rss,
-            io_read, io_write, project: repo, threads: e.threads, state: e.state.clone(), can_end,
+            io_read, io_write, project: repo, project_id, listeners, threads: e.threads, state: e.state.clone(), can_end,
         })
     }
-    model.Source { name: "Linux", rows, cpu: percent(busy, elapsed), total, available }
+    model.Source { name: "Linux", rows, cpu: percent(busy, elapsed), tcp_ok: tcp.ok, total, available }
 }
 
 priv fn release(fd: i64) needs { Linux } { let _ = Linux.close(fd.to_i32()) }
@@ -199,7 +214,7 @@ priv fn end_process(pid: u64, stamp: u64) needs { std.sys.Fs, Linux } fails { Pr
     }
 }
 
-priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Linux } fails { Problem } {
+priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, Linux } fails { Problem } {
     let args = std.os.args()
     if args.len() == 1 && args[0] == "--once" {
         let data = std.json.encode(snapshot()?)
@@ -218,7 +233,7 @@ priv fn run() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Lin
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, Linux } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemStdio, std.os.Libc, Linux } {
         try {
             run()?
             0

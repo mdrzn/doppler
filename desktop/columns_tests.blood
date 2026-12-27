@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn assert_layout(b: Columns, span: i32, mask: u64) {
+    let edge = column_edges(b)
+    assert edge[0] == b.x && edge[12] == b.x+span-12
+    assert b.parent-b.x >= 156
+    assert (b.shown & ~mask) == 0
+    for i in 0u64..12 {
+        let field = TABLE_FIELDS[i]
+        let width = edge[i+1]-edge[i]
+        assert width >= 0
+        assert (width > 0) == ((b.shown & (1u64 << field)) != 0)
+        if width > 0 { assert width >= 50 }
+    }
+}
+
+test "Every column selection fits a snapped and a full width table" {
+    for bits in 0u64..2048 {
+        let mask = bits*2+1
+        for extra in [0u64,DENSE_COLUMNS] {
+            let flags = mask | extra
+            assert_layout(column_layout(82,428,flags,3,false),428,mask)
+            let wide = column_layout(236,1700,flags,11,true)
+            assert_layout(wide,1700,mask)
+            assert wide.shown == mask
+        }
+    }
+}
+
+test "Sorting in automatic mode follows the selected column through a resize" {
+    let s = Screen {}
+    for field in 0u64..12 {
+        s.query.order = field
+        for page in [0u64,2] {
+            s.page = page
+            for w in [428i32,486,500,586,675,919,1139,1410,2200] {
+                let b = list_columns(s,19,w)
+                assert_layout(b,w,requested_fields(s,w))
+                assert (b.shown & (1u64 << field)) != 0
+            }
+        }
+    }
+}
+
+test "Column preferences preserve the last field enabled and fit older settings" {
+    let s = Screen { host_width: 528 }
+    s.prefs = read_preferences("{\"interval\":1000,\"compact\":true,\"wsl\":false}")
+    assert s.prefs.columns == 0 && s.prefs.compact && !s.prefs.wsl
+    column_action(mut s,249)
+    let port = 1u64 << 11
+    assert (s.prefs.columns & port) != 0
+    assert (list_columns(s,83,428).shown & port) != 0
+    column_action(mut s,252)
+    assert s.prefs.compact && (s.prefs.columns & DENSE_COLUMNS) != 0
+    column_action(mut s,246)
+    let parent = 1u64 << 7
+    let original = s.prefs.columns
+    assert ((original >> 12) & 15) == 7
+    assert (original & parent) != 0 && (original & port) != 0
+    s.prefs = read_preferences(std.json.encode(s.prefs))
+    assert s.prefs.columns == original && !s.prefs.wsl
+    assert (list_columns(s,83,428).shown & parent) != 0
+    column_action(mut s,246)
+    assert (s.prefs.columns & parent) == 0 && ((s.prefs.columns >> 12) & 15) == 0
+    column_action(mut s,251)
+    assert s.prefs.columns == 0 && s.prefs.compact
+    column_action(mut s,239)
+    column_action(mut s,253)
+    assert s.prefs.columns == 0
+}
+
+test "GPU, VRAM and listener headers sort observed values before missing values" {
+    let s = Screen { host_width: 1400 }
+    let listeners: Vec<model.Listener> = [model.Listener { address: "0.0.0.0", port: 8080 },
+        model.Listener { address: "127.0.0.1", port: 3000 }, model.Listener { address: "::1", port: 3000, v6: true }]
+    s.sources = [model.Source { name: "Windows", rows: [
+        model.Row { name: "missing", pid: 3 },
+        model.Row { name: "small", pid: 2, gpu: 0.0, vram: 0, listeners },
+        model.Row { name: "large", pid: 1, gpu: 12.5, vram: 1048576,
+            listeners: [model.Listener { address: "0.0.0.0", port: 65535 }] }
+    ] }]
+    for field in 9u64..12 {
+        assert header_id(field) == 221+field
+        s.query.order = field
+        for reverse in [false,true] {
+            s.query.reverse = reverse
+            refresh(mut s)
+            assert s.items.len() == 3 && s.items[2].index == 0
+            assert s.items[0].index == if reverse { 2u64 } else { 1u64 }
+        }
+    }
+    assert process_ports(s.sources[0].rows[1]) == ":3000  +1"
+    assert process_ports(s.sources[0].rows[0]) == "—"
+    assert process_vram(-1) == "—" && process_vram(0) == "0 B"
+    assert process_vram(1048576) == "1.0 MiB"
+}
+
+@target(os: "windows")
+test "A hidden window routes keyboard and mouse to every control in the columns popup" {
+    provide { Win, FrameApi, IconApi } {
+        let token = 0u64
+        assert Win.gd_start(mut token,GdiInput {},0) == 0
+        defer Win.gd_stop(token)
+        let hwnd = open_window()
+        assert hwnd != 0
+        let icons = AppIcons {}
+        defer release_icons(mut icons)
+        let surface = Surface {}
+        defer dispose_surface(mut surface)
+        defer { let _ = Win.close(hwnd) }
+        let s = test_screen()
+        let dpi = Win.dpi(hwnd).to_i32()
+        for width in [580i32,1090,1820] {
+            let height = if width < 600 { 490i32 } else { 756i32 }
+            assert Win.top(hwnd,0,0,0,width*dpi/96+25,height*dpi/96+14,22) != 0
+            s.menu = 10
+            s.prefs.columns = COLUMN_BITS
+            let hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert Win.visible(hwnd) == 0 && surface.dc != 0
+            assert !center_works(hits,22) && !center_works(hits,1000)
+            let keys = keyboard_targets(hits,10)
+            assert keys.len() == 14
+            for id in 240u64..254 {
+                assert center_works(hits,id)
+                assert center_works(keys,id)
+                move_focus(mut s,hits,false)
+                assert s.keyboard >= 240 && s.keyboard <= 253
+            }
+            s.keyboard = 0
+            s.menu = 0
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            if width > 600 {
+                for id in 230u64..233 { assert center_works(hits,id) }
+            }
+            s.prefs.columns = 1
+            hits = paint(hwnd,mut s,mut icons,mut surface)
+            assert center_works(hits,20) && center_works(hits,239)
+            assert !center_works(hits,23) && !center_works(hits,230)
+            let c = Canvas { full: width, maximized: false, dc: surface.dc, g: surface.gfx,
+                dpi: surface.dpi, w: width, h: height, fonts: surface.fonts.clone() }
+            let need = measure(c,"Ubuntu",2)+38
+            assert badge_width(c,need-1,"Ubuntu") == 0
+            assert badge_width(c,need,"Ubuntu") == need
+        }
+    }
+}

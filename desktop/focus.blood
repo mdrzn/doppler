@@ -8,7 +8,7 @@ priv fn keyboard_targets(hits: Vec<Hit>, menu: u64) -> Vec<Hit> {
     let list: Vec<Hit> = []
     for item in hits {
         let id = item.id
-        if id == 0 || id >= 300 || id == 31 || id == 73 || id == 59 || id == 17 { continue }
+        if id == 0 || (id >= 300 && !(menu == 12 && id >= 700 && id < 706)) || id == 31 || id == 73 || id == 59 || id == 17 { continue }
         if id == 39 && (menu == 0 || item.w > 150) { continue }
         if menu != 0 && item.y < BAR { continue }
         let x = item.x+if id == 10 { 9i32 } else { item.w/2 }
@@ -50,7 +50,7 @@ priv fn focus_box(c: Canvas, s: Screen, hits: Vec<Hit>) needs { Win } {
 
 priv fn focus_key(mut s: Screen, hwnd: u64, key: u64, h: i32, hits: Vec<Hit>, jobs: std.sync.Sink<Job>)
     -> bool needs { Win, FrameApi, IconApi, ClipboardApi, host.Win, std.sys.Env, std.sys.Fs } {
-    if key == 9 || ((s.menu == 1 || s.menu == 2 || s.menu == 8) && (key == 38 || key == 40)) {
+    if key == 9 || ((s.menu == 1 || s.menu == 2 || s.menu == 8 || s.menu == 9 || s.menu == 10 || s.menu == 12) && (key == 38 || key == 40)) {
         move_focus(mut s,hits,key == 38 || (key == 9 && Win.check_key(16)<0))
         return true
     }
@@ -73,6 +73,7 @@ priv fn focus_key(mut s: Screen, hwnd: u64, key: u64, h: i32, hits: Vec<Hit>, jo
             activate(mut s,hwnd,id,h,jobs)
             if s.menu == 4 || s.menu == 6 { s.keyboard = 39 }
             else if s.menu == 8 { s.keyboard = 85 }
+            else if s.menu == 10 { s.keyboard = if id == 239 { 240u64 } else { id } }
             else if s.menu == 1 || s.menu == 2 {
                 if id >= 40 && id <= 48 { s.keyboard = id }
                 else { s.keyboard = if s.menu == 1 { 47u64 } else { 33u64 } }

@@ -68,8 +68,8 @@ priv fn scroll_info(s: Screen, h: i32) -> (i32,i32,i32,u64) {
         let shift = if limit == 0 { 0i32 } else { (height-thumb)*std.num.min(limit,s.group_offset).to_i32()/limit.to_i32() }
         return (top,thumb,shift,limit)
     }
-    let count = if s.page == 3 { docker_count(h) } else { capacity(s,h) }
-    let top = if s.page == 3 { DOCKER_Y } else { list_y(s,h)+36 }
+    let count = if exploring(s) { explore_room(s,h) } else if s.page == 3 { docker_count(h) } else { capacity(s,h) }
+    let top = if exploring(s) { explore_top(s,h) } else if s.page == 3 { DOCKER_Y } else { list_y(s,h)+36 }
     let height = std.num.max(1i32,h-list_foot(s)-top)
     let limit = scroll_limit(s,h)
     let thumb = thumb_height(height,count+limit,count)
@@ -82,7 +82,7 @@ priv fn drag(mut s: Screen, y: i32, h: i32) {
     let range = std.num.max(1i32,h-list_foot(s)-top-thumb).to_u64()
     let pos = std.num.min(range,std.num.max(0i32,y-top-s.grip).to_u64())
     let next = (limit*pos+range/2)/range
-    if s.drag_apps { s.group_offset = next } else { s.offset = next }
+    if s.drag_apps { s.group_offset = next } else { s.offset = next; s.explore.focus = 0 }
 }
 
 priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync.Sink<Job>)
@@ -172,7 +172,8 @@ priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync
         if kind == 0x201 {
             s.pressed = id
             s.tip = false
-            if is_caret(id) {
+            if id == 300 && s.menu == 0 { open_sample(mut s,hits,x); s.pressed = 0 }
+            else if is_caret(id) {
                 point_cursor(mut s,id-CARET,s.search && Win.check_key(16)<0)
                 s.selecting = true
                 let _ = Win.capture(hwnd)
@@ -220,6 +221,7 @@ priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync
         let diff = s.wheel/40
         s.wheel -= diff*40
         if diff == 0 { return false }
+        if s.menu == 11 { palette_wheel(mut s,diff,h); return true }
         if s.menu == 5 { scroll_logs(mut s,diff,h); return true }
         if s.menu != 0 { return false }
         if split_groups(s) && pointer >= workspace_width(s,s.host_width) && pointer < panels_start(s,s.host_width) {
@@ -231,8 +233,26 @@ priv fn input(mut s: Screen, hwnd: u64, msg: Msg, hits: Vec<Hit>, jobs: std.sync
             s.overview = std.num.min(5i32,std.num.max(0i32,s.overview.to_i32()+if diff > 0 { 1i32 } else { -1i32 })).to_u64()
             return true
         }
+        s.explore.focus = 0
         s.offset = std.num.min(scroll_limit(s,h),std.num.max(0i32,s.offset.to_i32()+diff).to_u64())
         s.tip = false
+        return true
+    }
+    if kind == 0x100 && s.menu == 0 && msg.wp == 80 && Win.check_key(17) < 0 && Win.check_key(16) < 0 {
+        palette_open(mut s)
+        return true
+    }
+    if s.menu == 11 {
+        if kind == 0x100 {
+            if msg.wp == 13 { activate(mut s,hwnd,298,h,jobs); return true }
+            if palette_key(mut s,msg.wp,h) { return true }
+            let _ = Win.translate(msg)
+            return false
+        }
+        if kind == 0x102 { palette_type(mut s,msg.wp); return true }
+    }
+    if kind == 0x100 && s.menu == 0 && msg.wp == 79 && Win.check_key(17) < 0 {
+        if (msg.lp & 0x40000000) == 0 { activate(mut s,hwnd,295,h,jobs) }
         return true
     }
     if kind == 0x100 && (msg.lp & 0x40000000) != 0 && ((msg.wp == 46 || msg.wp == 32) && !s.search) { return false }

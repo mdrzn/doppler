@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+namespace host
+
+test "GPU counters accept decimal PID instances and reject totals and reserved or malformed IDs" {
+    assert pdh_pid("pid_42_luid_0x0000_0x0001_phys_0") == 42
+    for pid in ["", "+42", " 42", "42 ", "-1", "3a", "0", "4", "4294967296"] {
+        assert pdh_pid("pid_${pid}_luid_0x0000_0x0001_phys_0") == 0
+    }
+    assert pdh_pid("_Total") == 0
+    assert pdh_pid("pid_42") == 0
+}
+
+test "GPU usage takes the busiest engine per PID and sums shared engine time across processes" {
+    let processes: Map<u64, GpuProcess> = Map.new()
+    let engines: Map<str, f64> = Map.new()
+    let a = "pid_42_luid_0x0000_0x0001_phys_0_eng_0_engtype_3D"
+    let b = "pid_43_luid_0x0000_0x0001_phys_0_eng_0_engtype_3D"
+    let d = "pid_42_luid_0x0000_0x0001_phys_0_eng_1_engtype_Copy"
+    let e = "pid_44_luid_0x0000_0x0002_phys_0_eng_0_engtype_3D"
+    assert gpu_engine(mut processes, mut engines, a, 17.0) == 17.0
+    assert gpu_engine(mut processes, mut engines, b, 61.0) == 78.0
+    assert gpu_engine(mut processes, mut engines, d, 40.0) == 40.0
+    assert gpu_engine(mut processes, mut engines, e, 0.0) == 0.0
+    assert processes.get(42)?.busy == 40.0
+    assert processes.get(43)?.busy == 61.0
+    assert processes.get(44)?.busy == 0.0
+    assert processes.get(44)?.dedicated == -1
+    assert gpu_engine(mut processes, mut engines, e, 126.0) == 100.0
+    assert processes.get(44)?.busy == 100.0
+    assert gpu_engine(mut processes, mut engines, e, std.f64.NAN) < 0.0
+}
+
+test "Dedicated GPU memory adds adapter bytes independently of engine availability" {
+    let processes: Map<u64, GpuProcess> = Map.new()
+    let a = "pid_42_luid_0x0000_0x0001_phys_0"
+    let b = "pid_42_luid_0x0000_0x0002_phys_0"
+    gpu_memory(mut processes, a, -1.0)
+    gpu_memory(mut processes, a, std.f64.NAN)
+    gpu_memory(mut processes, a, std.i64.MAX.to_f64())
+    assert processes.is_empty()
+    gpu_memory(mut processes, a, 0.0)
+    assert processes.get(42)?.dedicated == 0
+    gpu_memory(mut processes, a, 4096.0)
+    gpu_memory(mut processes, b, 8192.0)
+    assert processes.get(42)?.dedicated == 12288 && processes.get(42)?.busy == -1.0
+}
+
+test "GPU attribution discards stale PID samples, unknown identities and restricted rows" {
+    let c = Counters { previous: 100, collected: 200 }
+    for pid in 42u64..47 {
+        c.processes.insert(pid, GpuProcess { busy: 24.0, dedicated: 4096 })
+    }
+    let src = model.Source { name: "Windows", rows: [
+        model.Row { name: "active", pid: 42, stamp: 99 },
+        model.Row { name: "new", pid: 43, stamp: 150 },
+        model.Row { name: "reused", pid: 44, stamp: 201 },
+        model.Row { name: "hidden", pid: 45, stamp: 50, state: "Restricted" },
+        model.Row { name: "unknown", pid: 46, stamp: 0 },
+        model.Row { name: "absent", pid: 47, stamp: 20 }
+    ] }
+    attach_gpu(c, mut src)
+    assert src.rows[0].gpu == 24.0 && src.rows[0].vram == 4096
+    assert src.rows[1].gpu == -1.0 && src.rows[1].vram == 4096
+    for i in 2..src.rows.len() {
+        assert src.rows[i].gpu == -1.0 && src.rows[i].vram == -1
+    }
+    c.processes.clear()
+    attach_gpu(c, mut src)
+    assert src.rows[0].gpu == -1.0 && src.rows[0].vram == -1
+    c.processes.insert(42, GpuProcess { busy: 24.0, dedicated: 4096 })
+    src.name = "Ubuntu"
+    attach_gpu(c, mut src)
+    assert src.rows[0].gpu == -1.0 && src.rows[0].vram == -1
+}

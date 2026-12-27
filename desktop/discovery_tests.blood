@@ -1,0 +1,270 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn example_listener(port: u64) -> model.Listener {
+    model.Listener { port, address: "127.0.0.1" }
+}
+
+priv fn session_sample() -> Screen {
+    let win = model.Source { name: "Windows", tcp_ok: true, rows: [
+        model.Row { name: "node.exe", pid: 18, stamp: 10, listeners: [example_listener(3000)], cpu: 1.2, memory: 340 },
+        model.Row { name: "some.exe", pid: 3000, stamp: 14, listeners: [example_listener(4040)], cpu: 3.2, memory: 540 }
+    ] }
+    let guest = model.Source { name: "Ubuntu", tcp_ok: true, total: 7000, available: 3956, rows: [
+        model.Row { name: "codex", pid: 7, stamp: 10, memory: 123, project: "shop", project_id: 7 },
+        model.Row { name: "node", pid: 18, stamp: 20, ppid: 7, memory: 320, listeners: [example_listener(3000),
+            model.Listener { port: 4050, address: "::", v6: true }], cpu: 8.5 },
+        model.Row { name: "claude", pid: 19, stamp: 15, memory: 230, project: "shop", project_id: 8 },
+        model.Row { name: "python", pid: 20, stamp: 21, ppid: 19, memory: 40, listeners: [example_listener(5000)] }
+    ] }
+    let s = Screen { sources: [move win,move guest] }
+    refresh(mut s)
+    s
+}
+
+test "Session drilldown keeps the root identity across sort changes and expires on PID reuse" {
+    let s = session_sample()
+    toggle_page(mut s,2)
+    assert exploring(s) && s.explore.groups.len() == 2
+    open_work(mut s,0)
+    assert is_list(s) && !exploring(s)
+    assert s.items.len() == 2 && s.items[0].index == 0 && s.items[1].depth == 1
+    s.sources[1].rows[2].memory = 800
+    refresh(mut s)
+    assert s.explore.position == 2 && s.items[0].index == 0
+    s.sources[1].rows[0].stamp = 125
+    refresh(mut s)
+    assert s.items.is_empty() && s.explore.position == 0
+    all_work(mut s)
+    assert exploring(s) && s.explore.groups.len() == 2
+}
+
+test "Project membership survives representative changes without merging same-name worktrees" {
+    let s = session_sample()
+    toggle_page(mut s,5)
+    assert s.explore.groups.len() == 2
+    open_work(mut s,0)
+    assert s.items.len() == 2
+    s.sources[1].rows[0].memory = 991
+    refresh(mut s)
+    assert s.items.len() == 2 && s.items[0].index == 0
+    group_ports(mut s)
+    assert s.page == 6 && s.explore.sockets.len() == 2
+    assert s.explore.sockets[1].port == 4050
+    assert s.explore.sockets[0].it.source == 1
+    clear_port_scope(mut s)
+    assert s.explore.sockets.len() == 5
+}
+
+test "Port search selects endpoints, disambiguates PID collisions and follows a session" {
+    let s = session_sample()
+    toggle_page(mut s,6)
+    replace_text(mut s,"3000")
+    assert s.explore.sockets.len() == 2
+    assert s.explore.sockets[0].port == 3000 && s.explore.sockets[1].port == 3000
+    focus_query(mut s)
+    replace_text(mut s,"os:wsl PORT:3000")
+    assert s.explore.sockets.len() == 1 && s.explore.sockets[0].it.source == 1
+    assert s.explore.sockets[0].owner == 0
+    let it = s.explore.sockets[0].it
+    drill(mut s,it,740)
+    assert s.page == 0 && selected(s,it)
+    back_to_source(mut s)
+    assert s.page == 6 && s.query.text == "os:wsl PORT:3000" && s.explore.sockets.len() == 1
+    inspect_owner(mut s,0)
+    assert s.page == 2 && s.items.len() == 2 && s.explore.position > 0
+}
+
+test "Endpoint actions only construct loopback URLs from known literal binds" {
+    assert local_url(example_listener(3000)) == "http://127.0.0.1:3000/"
+    let addr = model.Listener { address: "::1", v6: true, port: 12345 }
+    assert endpoint_text(addr) == "[::1]:12345"
+    assert local_url(addr) == "http://[::1]:12345/"
+    assert local_url(example_listener(0)).is_empty()
+    assert local_url(example_listener(65536)).is_empty()
+    for bad in ["127.0.0.1/example","localhost","10.0.0.1","::2","0.0.0.0:9999"] {
+        assert local_url(model.Listener { address: bad.clone(), port: 3000 }).is_empty()
+    }
+}
+
+test "Process lookup for a port or local file never crosses OS or PID lifetimes" {
+    let s = session_sample()
+    let owner = host.FileUser { pid: 18, stamp: 10 }
+    assert file_match(s,owner) is .Some(it) && it.source == 0 && it.index == 0
+    assert file_match(s,host.FileUser { pid: 18, stamp: 20 }) is .None
+    ports_of(mut s,model.Item { source: 0,index: 0 })
+    assert s.explore.sockets.len() == 1 && s.explore.sockets[0].it.source == 0
+    s.sources[0].rows[0].stamp = 20
+    refresh(mut s)
+    assert s.explore.sockets.is_empty()
+    assert file_match(s,owner) is .None
+    assert file_match(s,host.FileUser { pid: 18,stamp: 0 }) is .None
+}
+
+test "Graph clicks snap to the nearest visible sample and the pinned ranking stays frozen" {
+    let s = session_sample()
+    for t in 1u64..=76 {
+        s.last_win = t*1000
+        s.sources[0].cpu = if t == 70 { 82.4 } else { 6.5 }
+        s.sources[0].rows[0].cpu = if t == 70 { 68.2 } else { 1.2 }
+        record(mut s)
+    }
+    assert plot_index(60,15,0,700) == 45 && plot_index(60,15,700,700) == 59
+    assert plot_index(60,15,349,700) == 52
+    assert plot_index(1,60,8,90) == 0 && plot_index(0,30,0,0) == 0
+    toggle_page(mut s,1)
+    s.span = 15
+    peak_sample(mut s)
+    assert s.menu == 9 && s.book.host.len() == 60
+    s.sources[0].rows[0].stamp = 91
+    for t in 77u64..=140 { s.last_win = t*1000; record(mut s) }
+    assert s.book.frozen is .Some(frame) && frame.clock == 70000
+    if s.book.frozen is .Some(frozen) {
+        assert frozen.busy[0].cpu == 68.2 && frozen.busy[0].key.pid == 18 && frozen.large[0].key.pid == 3000
+        assert find_key(s,frozen.busy[0].key) is .None
+    }
+    let hits: Vec<Hit> = []
+    target(mut hits,300,100,180,701,187)
+    open_sample(mut s,hits,100)
+    assert s.book.frozen is .Some(first) && first.clock == 126000
+}
+
+test "WSL timeline follows the first readable source and never keeps stale ranks after a guest switch" {
+    let s = session_sample()
+    record_guest(mut s,900)
+    assert s.book.guest.len() == 1 && s.book.guest[0].busy[0].key.name == "node"
+    s.sources[1].name = "Fedora"
+    record_guest(mut s,2900)
+    assert s.book.guest.len() == 1 && s.book.guest[0].origin == "Fedora"
+    s.sources.truncate(1)
+    record_guest(mut s,4100)
+    assert s.book.guest.is_empty() && s.history[2].is_empty()
+}
+
+test "Observed parent loss is distinct from startup services and PID reuse" {
+    let s = session_sample()
+    let prev = s.sources[1].clone()
+    let after = prev.clone()
+    after.rows[0].stamp = 120
+    after.rows[1].ppid = 1
+    after.rows[2].listeners.push(example_listener(8022))
+    compare_samples(mut s.book,prev,after,true,2200)
+    assert s.book.detached.len() == 1 && s.book.detached[0].task.key.pid == 18
+    assert s.book.events.len() == 4 && s.book.events[3].kind == LISTENING
+    compare_samples(mut s.book,after,after,true,4400)
+    assert s.book.events.len() == 4
+    s.sources[1] = after.clone()
+    prune_detached(mut s)
+    assert s.book.detached.len() == 1
+    toggle_page(mut s,7)
+    s.explore.tab = 3
+    refresh(mut s)
+    assert s.explore.changes.len() == 1
+    replace_text(mut s,"codex")
+    assert s.explore.changes.len() == 1
+    s.sources[1].rows[1].stamp = 600
+    prune_detached(mut s)
+    refresh(mut s)
+    assert s.book.detached.is_empty() && s.explore.changes.is_empty()
+}
+
+test "Failed probes and temporary access changes do not fabricate process exits" {
+    let s = session_sample()
+    let prev = s.sources[1].clone()
+    let after = prev.clone()
+    after.rows[0].stamp = 0
+    compare_samples(mut s.book,prev,after,true,100)
+    compare_samples(mut s.book,after,prev,true,130)
+    after.error = "Timed out"
+    after.rows.truncate(1)
+    compare_samples(mut s.book,prev,after,true,200)
+    assert s.book.events.is_empty() && s.book.detached.is_empty()
+}
+
+test "History storage and scrolling are bounded" {
+    let s = session_sample()
+    for i in 1u64..=500 {
+        append_change(mut s.book.events,Change { task: measure_task(s.sources[0],0,false), clock: i, kind: STARTED },384)
+    }
+    toggle_page(mut s,7)
+    assert s.book.events.len() == 384 && s.book.events[0].clock == 117
+    assert explore_nav(mut s,35,520)
+    assert s.explore.focus == 384 && s.offset == scroll_limit(s,520)
+    assert explore_nav(mut s,36,520)
+    assert s.explore.focus == 1 && s.offset == 0
+}
+
+test "GPU rankings stay aligned across missing counters, evictions and PID reuse" {
+    let s = session_sample()
+    for t in 1u64..=140 {
+        s.last_win = t*1000
+        s.perf.gpu = if t%2 == 0 { -1.0 } else if t == 133 { 91.0 } else { 7.0 }
+        s.sources[0].rows[0].gpu = s.perf.gpu
+        s.sources[0].rows[1].vram = 80000000
+        record(mut s)
+    }
+    assert s.book.graphics.len() == 60 && s.history[3].len() == 60
+    assert s.book.graphics[0].clock == 21000 && s.book.host[0].clock == 81000
+    for t in 0u64..60 {
+        assert s.elapsed[3][t] == s.book.graphics[t].clock
+        assert s.history[3][t] == s.book.graphics[t].gpu
+    }
+    toggle_page(mut s,1)
+    s.overview = 3
+    s.span = 15
+    peak_sample(mut s)
+    assert s.book.frozen is .Some(m) && m.clock == 133000
+    if s.book.frozen is .Some(frozen) {
+        assert frozen.busy.len() == 1 && frozen.busy[0].gpu == 91.0
+        assert frozen.large.len() == 1 && frozen.large[0].vram == 80000000
+        assert frozen.large[0].key.pid == 3000 && frozen.large[0].gpu == -1.0
+        s.sources[0].rows[0].stamp = 103
+        assert find_key(s,frozen.busy[0].key) is .None
+    }
+}
+
+test "Keyboard focus tracks a changing session ranking and skips a reused listener PID" {
+    let s = session_sample()
+    toggle_page(mut s,2)
+    assert explore_nav(mut s,40,520)
+    let mark = row_anchor(s)
+    s.sources[1].rows[2].memory = 800
+    refresh(mut s)
+    follow_row(mut s,mark,1)
+    assert s.explore.focus == 2 && s.explore.groups[1].name == "codex"
+    toggle_page(mut s,6)
+    assert explore_nav(mut s,40,520)
+    let port = row_anchor(s)
+    s.pressed = OPEN_ENDPOINT
+    s.sources[0].rows[0].listeners.push(example_listener(2222))
+    refresh(mut s)
+    follow_row(mut s,port,1)
+    assert s.pressed == 0 && s.explore.focus == 2
+    s.sources[0].rows[0].stamp += 22
+    refresh(mut s)
+    follow_row(mut s,port,2)
+    assert s.explore.focus == 0
+}
+
+test "An exited process retains only its recorded data when Activity rolls over" {
+    let s = session_sample()
+    let prev = s.sources[1].clone()
+    s.sources[1].rows[1].stamp += 900
+    compare_samples(mut s.book,prev,s.sources[1],true,1100)
+    toggle_page(mut s,7)
+    s.explore.tab = 2
+    refresh(mut s)
+    assert s.explore.changes.len() == 1
+    choose_explore(mut s,0,500)
+    let mark = row_anchor(s)
+    assert s.page == 7 && s.menu == 13 && s.picked is .None
+    append_change(mut s.book.events,Change { task: measure_task(prev,2,true), clock: 1300, kind: STOPPED },384)
+    refresh(mut s)
+    follow_row(mut s,mark,1)
+    assert s.explore.focus == 2
+    s.book.events.clear()
+    refresh(mut s)
+    follow_row(mut s,mark,2)
+    assert s.book.past is .Some(e) && e.task.key.stamp == 20 && e.task.port == 3000 && e.task.ppid == 7
+    assert s.explore.focus == 0 && s.explore.changes.is_empty()
+}

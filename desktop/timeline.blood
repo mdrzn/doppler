@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+priv fn plot_index(n: u64, span: u64, pos: i32, width: i32) -> u64 {
+    let count = std.num.min(span,n)
+    if count < 2 || width < 1 { return n-std.num.min(n,1u64) }
+    let at = std.num.min(width,std.num.max(0i32,pos))
+    n-count+(at.to_u64()*(count-1)+width.to_u64()/2)/width.to_u64()
+}
+
+// Pin a copy of the ranked data so the graph can continue advancing behind
+// the panel. Disconnected distributions do not invalidate historical labels.
+priv fn freeze_sample(mut s: Screen, index: u64) {
+    if s.overview > 3 { return }
+    if s.overview == 3 {
+        if index >= s.book.graphics.len() { return }
+        s.book.frozen = .Some(s.book.graphics[index].clone())
+    } else if s.overview == 2 {
+        if index >= s.book.guest.len() { return }
+        s.book.frozen = .Some(s.book.guest[index].clone())
+    } else {
+        if index >= s.book.host.len() { return }
+        s.book.frozen = .Some(s.book.host[index].clone())
+    }
+    s.book.by_activity = s.overview == 0 || s.overview == 3
+    s.menu = 9
+    s.tip = false
+    s.search = false
+    s.keyboard = 0
+}
+
+priv fn open_sample(mut s: Screen, hits: Vec<Hit>, x: i32) {
+    if s.page != 1 || s.overview > 3 { return }
+    let n = if s.overview == 3 { s.book.graphics.len() } else if s.overview == 2 { s.book.guest.len() } else { s.book.host.len() }
+    for hit in hits {
+        if hit.id != 300 { continue }
+        freeze_sample(mut s,plot_index(n,s.span,x-hit.x,hit.w))
+        return
+    }
+}
+
+priv fn peak_sample(mut s: Screen) {
+    if s.overview > 3 || s.overview >= s.history.len() { return }
+    let points = s.history[s.overview]
+    if points.is_empty() { return }
+    let best = points.len()-std.num.min(points.len(),s.span)
+    for k in best..points.len() { if points[k] >= points[best] { best = k } }
+    freeze_sample(mut s,best)
+}
+
+priv fn trace_process(mut s: Screen, which: u64, h: i32) needs { Win } {
+    let .Some(m) = s.book.frozen else { return }
+    let row = if s.book.by_activity {
+        if which >= m.busy.len() { return }
+        m.busy[which].clone()
+    } else {
+        if which >= m.large.len() { return }
+        m.large[which].clone()
+    }
+    if find_key(s,row.key) is .Some(it) { drill(mut s,it,h) }
+    else { notify(mut s,"This process has exited or is unavailable.") }
+}
+
+priv fn reading_value(v: Reading, busy: bool, graphics: bool) -> f64 {
+    if graphics { return if busy { v.gpu } else { v.vram.to_f64() } }
+    if busy { v.cpu } else { v.memory.to_f64() }
+}
+
+priv fn timeline_rows(c: Canvas, s: Screen, mut hits: Vec<Hit>, rows: Vec<Reading>, graphics: bool,
+    x: i32, y: i32, w: i32, h: i32) needs { Win } {
+    let step = (h-37)/8
+    let tiny = w < 580
+    let ram = x+w-if tiny { 90i32 } else { 124i32 }
+    let cpu = ram-if tiny { 65i32 } else { 106i32 }
+    let pid = cpu-if tiny { 0i32 } else { 85i32 }
+    let state = pid-if tiny { 75i32 } else { 124i32 }
+    tile(c,x,y,w,30,6,BG)
+    label(c,x+12,y,state-x-14,30,"Process at sample",2,SOFT,0)
+    label(c,state+4,y,pid-state-6,30,"Now",2,SOFT,0)
+    label(c,pid,y,cpu-pid-8,30,"PID",2,SOFT,2)
+    label(c,cpu,y,ram-cpu-7,30,if graphics { "GPU" } else { "CPU" },2,SOFT,2)
+    label(c,ram,y,x+w-ram-10,30,if graphics { "VRAM" } else { "Memory" },2,SOFT,2)
+    if rows.is_empty() { label(c,x,y+34,w,h-36,"No measurable processes in this sample.",6,MUTED,1) }
+    for k in 0..rows.len() {
+        let v = rows[k]
+        let top = y+34+step*k.to_i32()
+        let id = 280+k
+        let live = find_key(s,v.key) is .Some(_)
+        if live {
+            if s.hovered == id { tile(c,x,top,w,step,6,BORDER) }
+            target(mut hits,id,x,top,w,step)
+        }
+        let accent = if graphics { LILAC } else { RED }
+        let color = if s.book.by_activity { accent } else { ICE }
+        let peak = reading_value(rows[0],s.book.by_activity,graphics)
+        let current = reading_value(v,s.book.by_activity,graphics)
+        if peak > 0.0 && !tiny && s.hovered != id {
+            let width = ((state-x-7).to_f64()*std.num.min(1.0,current/peak)).to_i32()
+            if width > 3 { tile(c,x,top+3,width,step-6,4,tint(INPUT,color,11)) }
+        }
+        label(c,x+11,top,state-x-17,step,v.key.name,8,PAPER,0)
+        label(c,state+4,top,pid-state-7,step,if live { "Inspect  ›" } else { "Gone" },2,if live { MINT } else { MUTED },0)
+        label(c,pid,top,cpu-pid-8,step,"${v.key.pid}",16,MUTED,2)
+        let usage = if graphics { v.gpu } else { v.cpu }
+        let number = if usage < 0.0 { "—" } else { "${num1(usage)}%" }
+        label(c,cpu,top,ram-cpu-7,step,number,8,if s.book.by_activity { accent } else { SOFT },2)
+        label(c,ram,top,x+w-ram-10,step,if graphics { process_vram(v.vram) } else { mem(v.memory) },8,if s.book.by_activity { SOFT } else { ICE },2)
+        hairline(c,x,top+step-1,w,EDGE)
+    }
+}
+
+priv fn timeline_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let .Some(m) = s.book.frozen else { return }
+    let w = std.num.min(775i32,c.w-46)
+    let h = std.num.min(513i32,c.h-72)
+    let x = (c.w-w)/2
+    let y = (c.h-h+48)/2
+    let graphics = m.gpu >= 0.0
+    let age = offset_time(s.book.latest,m.clock)
+    let stamp = if age == "now" { "Latest sample" } else { "$age ago" }
+    floating(c,mut hits,x,y,w,h)
+    label(c,x+22,y+10,w-85,35,"Sample   /   ${m.origin}",4,PAPER,0)
+    tool(c,s,mut hits,39,x+w-49,y+12,32,0xe711,false)
+    label(c,x+22,y+50,w-233,27,stamp,8,MUTED,0)
+    for i in 0u64..2 {
+        let left = x+w-224+101*i.to_i32()
+        let on = s.book.by_activity == (i == 0)
+        let col = if i != 0 { ICE } else if graphics { LILAC } else { RED }
+        let id = 274+i
+        let text = if graphics {
+            if i == 0 { "GPU ${num1(m.gpu)}%" } else { "VRAM" }
+        } else if i == 0 { "CPU ${num1(m.cpu)}%" } else { "RAM ${num1(m.ram)}%" }
+        if on || s.hovered == id { tile(c,left,y+48,99,31,6,if on { tint(PANEL,col,17) } else { BORDER }) }
+        label(c,left,y+48,99,31,text,8,if on { col } else { SOFT },1)
+        target(mut hits,id,left,y+48,99,31)
+    }
+    if s.book.by_activity { timeline_rows(c,s,mut hits,m.busy,graphics,x+19,y+91,w-38,h-131) }
+    else { timeline_rows(c,s,mut hits,m.large,graphics,x+19,y+91,w-38,h-131) }
+    let hint = if graphics { "Busiest GPU engine per process and dedicated video memory. Engine percentages do not add up." }
+        else { "Top eight readable processes at this sample. Shared pages may appear more than once." }
+    label(c,x+22,y+h-36,w-44,29,hint,11,MUTED,0)
+}
+
+// A name and PID may already belong to a different process by the time the
+// user opens Activity. This view only reads a copy of the selected record.
+priv fn past_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let .Some(e) = s.book.past else { return }
+    let task = e.task
+    let key = task.key
+    let w = std.num.min(536i32,c.w-46)
+    let h = std.num.min(365i32,c.h-74)
+    let x = (c.w-w)/2
+    let y = (c.h-h+48)/2
+    floating(c,mut hits,x,y,w,h)
+    label(c,x+22,y+10,w-85,35,key.name,4,PAPER,0)
+    tool(c,s,mut hits,39,x+w-49,y+12,32,0xe711,false)
+    let age = offset_time(s.book.latest,e.clock)
+    let stamp = if age == "now" { "Latest sample" } else { "$age ago" }
+    label(c,x+22,y+47,w-44,25,"${event_name(e)}   ·   $stamp   ·   ${key.origin}",8,SOFT,0)
+    let parent = if e.parent != "" { "${e.parent} exited" } else if task.ppid != 0 { "${task.ppid}" } else { "—" }
+    let port = if !task.address.is_empty() {
+        endpoint_text(model.Listener { address: task.address.clone(), port: task.port, v6: task.address.contains(":") })
+    } else if task.port > 0 { ":${task.port}" } else { "—" }
+    let project = if task.project.is_empty() { "—" } else { task.project.clone() }
+    let names = ["PID","Parent","CPU","Memory","Project","TCP port"]
+    let values = ["${key.pid}",parent,"${num1(task.cpu)}%",mem(task.memory),project,port]
+    let step = (h-133)/3
+    for i in 0u64..6 {
+        let left = x+22+(i%2).to_i32()*(w-44)/2
+        let top = y+84+(i/2).to_i32()*step
+        let width = (w-44)/2
+        hairline(c,left,top,width,BORDER)
+        label(c,left,top+5,width-12,step/2-5,names[i],2,MUTED,0)
+        let ink = if i == 2 { RED } else if i == 3 { ICE } else { PAPER }
+        label(c,left,top+step/2-5,width-12,step/2,values[i],1,ink,0)
+    }
+    let note = if e.kind == STOPPED { "Values from the last sample before the process exited." }
+        else { "Values at the time of this event. No matching process is visible now." }
+    label(c,x+22,y+h-40,w-44,27,note,11,MUTED,0)
+}

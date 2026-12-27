@@ -33,6 +33,9 @@ priv struct WndClass {
 }
 
 priv shareable extern service Win {
+    fn file_dialog(mut dialog: FileDialog) -> i32 = "GetOpenFileNameW";
+    fn dialog_error() -> u32 = "CommDlgExtendedError";
+    fn launch(hwnd: u64, op: u64, @ptr url: [u16], params: u64, folder: u64, show: i32) -> i64 = "ShellExecuteW";
     fn set_buffer(hwnd: u64, index: i32, dc: u64) -> u64 = "SetWindowLongPtrW";
     fn get_buffer(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW";
     fn gd_start(mut token: u64, input: GdiInput, output: u64) -> i32 = "GdiplusStartup";
@@ -141,7 +144,9 @@ pub fn doppler_proc(hwnd: u64, kind: u32, wp: u64, lp: u64) -> u64 {
             blit_frame(hwnd,wp)
             return 1
         }
-        if kind == 0x232 { let _ = Win.invalidate(hwnd,0,0) }
+        // A resize that only shrinks the client area can leave all pixels
+        // valid. Repaint so hit testing uses the new sidebar and columns.
+        if kind == 0x232 || (kind == 5 && wp != 1) { let _ = Win.invalidate(hwnd,0,0) }
         if kind == 0x215 || kind == 0x1f || kind == 8 {
             // Synchronous cancellation or focus change while dragging.
             let _ = Win.post(hwnd,0x8003,0,0)

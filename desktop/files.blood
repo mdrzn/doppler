@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: MIT
+namespace desktop
+
+// OPENFILENAMEW x64. Explicit padding keeps every native pointer aligned.
+// Use a fixed global allocation while the modal system picker owns the buffer.
+@repr(C)
+priv struct FileDialog {
+    priv size: u32 = 152
+    priv align: u32 = 0
+    priv owner: u64
+    priv instance: u64 = 0
+    priv filter: u64 = 0
+    priv custom: u64 = 0
+    priv max_custom: u32 = 0
+    priv selected_filter: u32 = 0
+    priv file: u64
+    priv capacity: u32 = 32768
+    priv pad: u32 = 0
+    priv caption: u64 = 0
+    priv caption_len: u32 = 0
+    priv padding: u32 = 0
+    priv dir: u64 = 0
+    priv title: u64
+    // Explorer UI, keep CWD, existing file and path, hide read-only,
+    // don't dereference .lnk shortcuts or add files to recent documents.
+    // OFN_SHAREAWARE lets the picker return a name on a sharing violation.
+    priv flags: u32 = 0x029a580c
+    priv parts: u32 = 0
+    priv ext: u64 = 0
+    priv user: u64 = 0
+    priv hook: u64 = 0
+    priv template: u64 = 0
+    priv reserved: u64 = 0
+    priv flags_ex: u64 = 0
+}
+
+priv struct FileLookup {
+    priv pending: bool = false
+    priv label: str = ""
+    priv data: host.FileUsers = host.FileUsers {}
+    priv offset: u64 = 0
+}
+
+priv fn file_match(s: Screen, task: host.FileUser) -> Option<model.Item> {
+    if task.stamp == 0 || task.pid == 0 || s.sources.is_empty() { return .None }
+    for i in 0..s.sources[0].rows.len() {
+        let row = s.sources[0].rows[i]
+        if task.pid == row.pid && task.stamp == row.stamp { return .Some(model.Item { source: 0,index: i }) }
+    }
+    .None
+}
+
+priv fn request_file(mut s: Screen, path: str, jobs: std.sync.Sink<Job>) needs { Win } {
+    if s.files.pending { s.menu = 12; return }
+    let base = std.path.file_name(path.replace("\\","/")) ?? ""
+    if jobs.try_send(Job.Lookup(path.clone())) is .Err(_) {
+        notify(mut s,"Worker busy. Try again.")
+        return
+    }
+    s.files = FileLookup { pending: true, label: base }
+    s.menu = 12
+    s.keyboard = 0
+}
+
+priv fn choose_file(mut s: Screen, hwnd: u64, jobs: std.sync.Sink<Job>) needs { Win, ClipboardApi } {
+    if s.files.pending { s.menu = 12; return }
+    let ptr = ClipboardApi.alloc(0x40,65536)
+    if ptr == 0 { notify(mut s,"Could not allocate a path buffer."); return }
+    defer { let _ = ClipboardApi.free(ptr) }
+    let buf: [u16;80] = [0u16;80]
+    let title = Win.address(mut buf[0..80],wide("Find Windows processes using a local file").view_of(),80)
+    let dialog = FileDialog { owner: hwnd, file: ptr, title }
+    if Win.file_dialog(mut dialog) == 0 {
+        if Win.dialog_error() != 0 { notify(mut s,"Windows could not open the file picker.") }
+        return
+    }
+    let dest: [u16;260] = [0u16;260]
+    let _ = ClipboardApi.read(mut dest[0..260],ptr,520)
+    let n = 0u64
+    while n < 260 && dest[n] != 0 { n += 1 }
+    if n == 260 { notify(mut s,"Choose a local file with a path below 260 characters."); return }
+    let path = std.utf16.utf16_to_utf8_strict(dest[0..n]) ?? ""
+    if !path.is_empty() { request_file(mut s,path,jobs) }
+}
+
+priv fn file_step(mut s: Screen, next: bool) {
+    let n = s.files.data.tasks.len()
+    if next && s.files.offset+6 < n { s.files.offset += 6 }
+    if !next && s.files.offset >= 6 { s.files.offset -= 6 }
+}
+
+priv fn file_panel(c: Canvas, s: Screen, mut hits: Vec<Hit>) needs { Win } {
+    let w = std.num.min(582i32,c.w-46)
+    let h = std.num.min(425i32,c.h-74)
+    let x = (c.w-w)/2
+    let y = (c.h-h+48)/2
+    floating(c,mut hits,x,y,w,h)
+    let n = s.files.data.tasks.len()
+    label(c,x+22,y+13,w-85,32,"Processes using this file",4,PAPER,0)
+    tool(c,s,mut hits,39,x+w-49,y+12,32,0xe711,false)
+    glyph(c,x+19,y+48,25,24,0xe7c3,ICE)
+    label(c,x+51,y+48,w-73,24,s.files.label,8,SOFT,0)
+    hairline(c,x+18,y+85,w-36,BORDER)
+    let first = std.num.min(n,s.files.offset)
+    let end = std.num.min(n,first+6)
+    let height = (h-178)/6
+    if n == 0 {
+        let err = s.files.data.error
+        let text = if s.files.pending { "Checking with Windows…" }
+            else if err != "" { err } else { "No matching file users reported." }
+        text_block(c,x+29,y+126,w-58,h-213,text,0,if err == "" { SOFT } else { AMBER })
+    }
+    for i in first..end {
+        let task = s.files.data.tasks[i]
+        let top = y+92+(i-first).to_i32()*height
+        let it = file_match(s,task)
+        let id = 700+i-first
+        let live = it is .Some(_)
+        if live && s.hovered == id { tile(c,x+16,top,w-32,height,6,BORDER) }
+        let name = if it is .Some(row) { s.sources[0].rows[row.index].name.clone() } else { "No live match" }
+        label(c,x+27,top,w-231,height,name,8,if live { PAPER } else { MUTED },0)
+        label(c,x+w-204,top,91,height,"PID ${task.pid}",16,MUTED,2)
+        if live {
+            label(c,x+w-108,top,79,height,"Inspect  ›",2,MINT,2)
+            target(mut hits,id,x+16,top,w-32,height)
+        }
+    }
+    label(c,x+21,y+h-85,w-42,24,"Windows Restart Manager may omit some open files.",11,MUTED,0)
+    if n > 6 {
+        tool(c,s,mut hits,296,x+20,y+h-48,32,0xe76b,false)
+        label(c,x+52,y+h-48,103,32,"${first+1}–$end of $n",11,SOFT,1)
+        tool(c,s,mut hits,297,x+155,y+h-48,32,0xe76c,false)
+    }
+    if !s.files.pending { button(c,mut hits,295,x+w-176,y+h-49,154,"Choose another…",false,s.hovered) }
+}
