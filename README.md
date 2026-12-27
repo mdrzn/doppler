@@ -1,6 +1,10 @@
 # Doppler
 
-Doppler is a native Windows task manager for Windows and WSL 2, written in [Blood](https://github.com/anomalyco/blood). When a dev server says port 3000 is busy, Doppler can show you which process has it open, which distribution it runs in and which coding agent started it.
+Doppler is a task manager for Windows and WSL 2. When a dev server says port 3000 is busy, you can follow the port to its process, see where it runs and open the coding session that started it.
+
+The native Windows interface and Linux probe are written in [Blood](https://github.com/anomalyco/blood).
+
+**[Download for Windows x64](https://github.com/mdrzn/doppler/releases/download/v0.3.1/Doppler-0.3.1-windows-x64.zip)** · [Release notes and files](https://github.com/mdrzn/doppler/releases/tag/v0.3.1)
 
 ![A Windows process and eight WSL agent trees ranked by memory, with their listening ports](docs/agents.png)
 
@@ -8,7 +12,7 @@ Doppler is a native Windows task manager for Windows and WSL 2, written in [Bloo
 
 ## Run Doppler 0.3.1
 
-[Download the Windows x64 ZIP](https://github.com/mdrzn/doppler/releases/download/v0.3.1/Doppler-0.3.1-windows-x64.zip). Extract it to a local drive and open `Doppler.exe` as your regular user. Keep `doppler-probe` beside the executable. Windows monitoring works on its own.
+Extract the entire ZIP to a local drive and open `Doppler.exe` as your regular user. Keep `doppler-probe` beside the executable. Windows monitoring works on its own.
 
 The portable build was tested on Windows 11 x64 and uses the Microsoft Visual C++ x64 runtime. The Linux probe needs x86-64, glibc 2.34 or later and standard WSL drive mounts such as `/mnt/c`.
 

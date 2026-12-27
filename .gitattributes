@@ -4,3 +4,8 @@
 *.ps1 text eol=lf
 *.ico binary
 *.png binary
+
+# Only the Blood packages implement the app. Keep build and test drivers
+# out of the language breakdown while Linguist lacks support for .blood.
+tools/** linguist-detectable=false
+tests/** linguist-detectable=false
