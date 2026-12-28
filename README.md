@@ -1,5 +1,7 @@
 # Doppler
 
+[![Release downloads](https://img.shields.io/github/downloads/mdrzn/doppler/total?color=2ea44f)](https://github.com/mdrzn/doppler/releases)
+
 Doppler is a task manager for Windows and WSL 2. When a dev server says port 3000 is busy, you can follow the port to its process, see where it runs and open the coding session that started it.
 
 The native Windows interface and Linux probe are written in [Blood](https://github.com/anomalyco/blood).
