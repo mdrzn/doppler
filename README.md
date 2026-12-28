@@ -1,6 +1,4 @@
-# Doppler
-
-[![Release downloads](https://img.shields.io/github/downloads/mdrzn/doppler/total?color=2ea44f)](https://github.com/mdrzn/doppler/releases)
+# Doppler <a href="https://github.com/mdrzn/doppler/releases"><img align="right" height="20" src="https://img.shields.io/github/downloads/mdrzn/doppler/total?color=2ea44f" alt="Release downloads"></a>
 
 Doppler is a task manager for Windows and WSL 2. When a dev server says port 3000 is busy, you can follow the port to its process, see where it runs and open the coding session that started it.
 
